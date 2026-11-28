@@ -18694,7 +18694,7 @@ index 0ece8fd..0857478 100644
      d3d12_command_queue_submit_locked(command_queue);
  
 diff --git a/libs/vkd3d/libs/vkd3d/device.c b/libs/vkd3d/libs/vkd3d/device.c
-index 5f16fef..67bd329 100644
+index 5f16fef..badd0b4 100644
 --- a/libs/vkd3d/libs/vkd3d/device.c
 +++ b/libs/vkd3d/libs/vkd3d/device.c
 @@ -1799,6 +1799,7 @@ static HRESULT vkd3d_init_device_caps(struct d3d12_device *device,
@@ -18722,15 +18722,36 @@ index 5f16fef..67bd329 100644
      }
  
      if (device->use_vk_heaps)
-@@ -2413,6 +2415,7 @@ static HRESULT d3d12_device_init_pipeline_cache(struct d3d12_device *device)
+@@ -2413,6 +2415,24 @@ static HRESULT d3d12_device_init_pipeline_cache(struct d3d12_device *device)
      VkResult vr;
  
      vkd3d_mutex_init(&device->pipeline_cache_mutex);
 +    device->pso_hints = NULL;
++    vkd3d_pso_async_init(device);
++
++    /* Barrique: MoltenVK holds one lock per VkPipelineCache across the SPIR-V to
++     * MSL conversion and the Metal library compile, so with a device-wide
++     * cache every pipeline in the process compiles one at a time (a single
++     * MTLCompilerService busy, zone changes stalling for seconds). Without a
++     * cache it locks per shader module and keeps the same in-memory reuse.
++     * VKD3D_BARRIQUE_PIPELINE_CACHE=1 creates the cache anyway. */
++    {
++        const char *env = getenv("VKD3D_BARRIQUE_PIPELINE_CACHE");
++
++        if (!env || *env != '1')
++        {
++            device->vk_pipeline_cache = VK_NULL_HANDLE;
++            return S_OK;
++        }
++    }
  
      cache_info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
      cache_info.pNext = NULL;
-@@ -2436,6 +2439,7 @@ static void d3d12_device_destroy_pipeline_cache(struct d3d12_device *device)
+@@ -2433,9 +2453,11 @@ static void d3d12_device_destroy_pipeline_cache(struct d3d12_device *device)
+ {
+     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+ 
++    vkd3d_pso_async_cleanup(device);
      if (device->vk_pipeline_cache)
          VK_CALL(vkDestroyPipelineCache(device->vk_device, device->vk_pipeline_cache, NULL));
  
@@ -18738,7 +18759,7 @@ index 5f16fef..67bd329 100644
      vkd3d_mutex_destroy(&device->pipeline_cache_mutex);
  }
  
-@@ -3162,6 +3166,7 @@ static ULONG STDMETHODCALLTYPE d3d12_device_Release(ID3D12Device9 *iface)
+@@ -3162,6 +3184,7 @@ static ULONG STDMETHODCALLTYPE d3d12_device_Release(ID3D12Device9 *iface)
          vkd3d_private_store_destroy(&device->private_store);
  
          vkd3d_cleanup_format_info(device);
@@ -18746,7 +18767,7 @@ index 5f16fef..67bd329 100644
          vkd3d_vk_descriptor_heap_layouts_cleanup(device);
          vkd3d_uav_clear_state_cleanup(&device->uav_clear_state, device);
          vkd3d_destroy_null_resources(&device->null_resources, device);
-@@ -5680,6 +5685,7 @@ static HRESULT d3d12_device_init(struct d3d12_device *device,
+@@ -5680,6 +5703,7 @@ static HRESULT d3d12_device_init(struct d3d12_device *device,
  
      if (FAILED(hr = vkd3d_vk_descriptor_heap_layouts_init(device)))
          goto out_cleanup_uav_clear_state;
@@ -18963,7 +18984,7 @@ index f1491cb..7525ce6 100644
              gpu_address - resource->gpu_address, VK_WHOLE_SIZE, vk_buffer_view);
  }
 diff --git a/libs/vkd3d/libs/vkd3d/state.c b/libs/vkd3d/libs/vkd3d/state.c
-index 14f5250..6639646 100644
+index 14f5250..a1e3a8b 100644
 --- a/libs/vkd3d/libs/vkd3d/state.c
 +++ b/libs/vkd3d/libs/vkd3d/state.c
 @@ -95,6 +95,8 @@ static void d3d12_root_signature_cleanup(struct d3d12_root_signature *root_signa
@@ -19416,7 +19437,15 @@ index 14f5250..6639646 100644
      switch (desc->strip_cut_value)
      {
          case D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED:
-@@ -3758,6 +4001,158 @@ fail:
+@@ -3733,6 +3976,7 @@ static HRESULT d3d12_pipeline_state_init_graphics(struct d3d12_pipeline_state *s
+     graphics->root_signature = root_signature;
+ 
+     list_init(&graphics->compiled_pipelines);
++    list_init(&graphics->pending_compiles);
+ 
+     if (FAILED(hr = vkd3d_private_store_init(&state->private_store)))
+         goto fail;
+@@ -3758,6 +4002,336 @@ fail:
      return hr;
  }
  
@@ -19516,9 +19545,187 @@ index 14f5250..6639646 100644
 +    vkd3d_mutex_unlock(&device->pipeline_cache_mutex);
 +}
 +
++enum pso_compile_mode
++{
++    PSO_COMPILE_DRAW,       /* a draw needs the pipeline */
++    PSO_COMPILE_CREATION,   /* precompile when the PSO is created */
++    PSO_COMPILE_WORKER,     /* asynchronous compile thread */
++};
++
 +static VkPipeline d3d12_pipeline_state_get_or_create_pipeline_internal(struct d3d12_pipeline_state *state,
 +        D3D12_PRIMITIVE_TOPOLOGY topology, const uint32_t *strides, VkFormat dsv_format,
-+        VkRenderPass *vk_render_pass, bool precompile);
++        VkRenderPass *vk_render_pass, enum pso_compile_mode mode);
++
++/* Barrique: Metal compiles a pipeline in 10-500 ms. Compiling it on the thread
++ * that creates the PSO stalls Unreal Engine's render thread when a new area
++ * streams in. Pipelines known when the PSO is created compile on worker
++ * threads, several at a time, and a draw waits only for its own pipeline.
++ * (Skipping draws whose pipeline isn't ready hangs Hogwarts Legacy's loading.)
++ * VKD3D_BARRIQUE_ASYNC_PSO=0 compiles synchronously;
++ * VKD3D_BARRIQUE_ASYNC_PSO_THREADS sets the worker count (default 4). */
++
++#define VKD3D_PSO_ASYNC_MAX_THREADS 16
++
++struct vkd3d_pso_async
++{
++    struct vkd3d_mutex mutex;
++    struct vkd3d_cond job_cond;
++    struct vkd3d_cond done_cond;
++    struct list jobs;
++    bool should_exit;
++    unsigned int thread_count, max_threads;
++    union vkd3d_thread_handle threads[VKD3D_PSO_ASYNC_MAX_THREADS];
++};
++
++struct vkd3d_pso_async_job
++{
++    struct list entry;          /* in vkd3d_pso_async.jobs */
++    struct list pending_entry;  /* in d3d12_graphics_pipeline_state.pending_compiles */
++    struct d3d12_pipeline_state *state;
++    struct vkd3d_pipeline_key key;
++    D3D12_PRIMITIVE_TOPOLOGY topology;
++    uint32_t strides[D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT];
++    VkFormat dsv_format;
++};
++
++void vkd3d_pso_async_init(struct d3d12_device *device)
++{
++    struct vkd3d_pso_async *async;
++    const char *env;
++
++    device->pso_async = NULL;
++    env = getenv("VKD3D_BARRIQUE_ASYNC_PSO");
++    if (env && !strcmp(env, "0"))
++        return;
++    if (!(async = vkd3d_calloc(1, sizeof(*async))))
++        return;
++    async->max_threads = 4;
++    if ((env = getenv("VKD3D_BARRIQUE_ASYNC_PSO_THREADS")) && atoi(env) > 0)
++        async->max_threads = min(atoi(env), VKD3D_PSO_ASYNC_MAX_THREADS);
++    vkd3d_mutex_init(&async->mutex);
++    vkd3d_cond_init(&async->job_cond);
++    vkd3d_cond_init(&async->done_cond);
++    list_init(&async->jobs);
++    device->pso_async = async;
++}
++
++void vkd3d_pso_async_cleanup(struct d3d12_device *device)
++{
++    struct vkd3d_pso_async *async = device->pso_async;
++    unsigned int i;
++
++    if (!async)
++        return;
++    vkd3d_mutex_lock(&async->mutex);
++    async->should_exit = true;
++    vkd3d_cond_broadcast(&async->job_cond);
++    vkd3d_mutex_unlock(&async->mutex);
++    for (i = 0; i < async->thread_count; ++i)
++        vkd3d_join_thread(device->vkd3d_instance, &async->threads[i]);
++    vkd3d_cond_destroy(&async->done_cond);
++    vkd3d_cond_destroy(&async->job_cond);
++    vkd3d_mutex_destroy(&async->mutex);
++    vkd3d_free(async);
++    device->pso_async = NULL;
++}
++
++static void *pso_async_worker_main(void *arg)
++{
++    struct d3d12_device *device = arg;
++    struct vkd3d_pso_async *async = device->pso_async;
++    struct vkd3d_pso_async_job *job;
++    VkRenderPass vk_render_pass;
++
++    vkd3d_set_thread_name("vkd3d_pso");
++
++    vkd3d_mutex_lock(&async->mutex);
++    for (;;)
++    {
++        if (list_empty(&async->jobs))
++        {
++            if (async->should_exit)
++                break;
++            vkd3d_cond_wait(&async->job_cond, &async->mutex);
++            continue;
++        }
++        job = LIST_ENTRY(list_head(&async->jobs), struct vkd3d_pso_async_job, entry);
++        list_remove(&job->entry);
++        vkd3d_mutex_unlock(&async->mutex);
++
++        d3d12_pipeline_state_get_or_create_pipeline_internal(job->state, job->topology, job->strides,
++                job->dsv_format, &vk_render_pass, PSO_COMPILE_WORKER);
++
++        vkd3d_mutex_lock(&async->mutex);
++        list_remove(&job->pending_entry);
++        vkd3d_cond_broadcast(&async->done_cond);
++        vkd3d_mutex_unlock(&async->mutex);
++        ID3D12PipelineState_Release(&job->state->ID3D12PipelineState_iface);
++        vkd3d_free(job);
++        vkd3d_mutex_lock(&async->mutex);
++    }
++    vkd3d_mutex_unlock(&async->mutex);
++    return NULL;
++}
++
++/* called with async->mutex held */
++static struct vkd3d_pso_async_job *pso_async_find_pending(struct d3d12_pipeline_state *state,
++        const struct vkd3d_pipeline_key *key)
++{
++    struct vkd3d_pso_async_job *job;
++
++    LIST_FOR_EACH_ENTRY(job, &state->u.graphics.pending_compiles, struct vkd3d_pso_async_job, pending_entry)
++    {
++        if (!memcmp(&job->key, key, sizeof(*key)))
++            return job;
++    }
++    return NULL;
++}
++
++static void pso_async_enqueue(struct d3d12_pipeline_state *state, const struct vkd3d_pipeline_key *key,
++        D3D12_PRIMITIVE_TOPOLOGY topology, const uint32_t *strides, VkFormat dsv_format)
++{
++    struct d3d12_device *device = state->device;
++    struct vkd3d_pso_async *async = device->pso_async;
++    struct vkd3d_pso_async_job *job;
++
++    vkd3d_mutex_lock(&async->mutex);
++    if (pso_async_find_pending(state, key) || async->should_exit
++            || !(job = vkd3d_malloc(sizeof(*job))))
++    {
++        vkd3d_mutex_unlock(&async->mutex);
++        return;
++    }
++    job->state = state;
++    job->key = *key;
++    job->topology = topology;
++    memcpy(job->strides, strides, sizeof(job->strides));
++    job->dsv_format = dsv_format;
++    ID3D12PipelineState_AddRef(&state->ID3D12PipelineState_iface);
++    list_add_tail(&async->jobs, &job->entry);
++    list_add_tail(&state->u.graphics.pending_compiles, &job->pending_entry);
++    if (async->thread_count < async->max_threads
++            && SUCCEEDED(vkd3d_create_thread(device->vkd3d_instance, pso_async_worker_main,
++            device, &async->threads[async->thread_count])))
++        ++async->thread_count;
++    vkd3d_cond_signal(&async->job_cond);
++    vkd3d_mutex_unlock(&async->mutex);
++}
++
++/* returns whether the pipeline was pending */
++static bool pso_async_wait(struct d3d12_pipeline_state *state, const struct vkd3d_pipeline_key *key)
++{
++    struct vkd3d_pso_async *async = state->device->pso_async;
++    bool was_pending = false;
++
++    vkd3d_mutex_lock(&async->mutex);
++    while (pso_async_find_pending(state, key))
++    {
++        was_pending = true;
++        vkd3d_cond_wait(&async->done_cond, &async->mutex);
++    }
++    vkd3d_mutex_unlock(&async->mutex);
++    return was_pending;
++}
 +
 +static void d3d12_pipeline_state_precompile(struct d3d12_pipeline_state *state)
 +{
@@ -19565,7 +19772,7 @@ index 14f5250..6639646 100644
 +
 +    state->u.graphics.precompile_status = PSO_PRECOMPILE_DONE;
 +    if (d3d12_pipeline_state_get_or_create_pipeline_internal(state, topology, strides,
-+            VK_FORMAT_UNDEFINED, &vk_render_pass, true))
++            VK_FORMAT_UNDEFINED, &vk_render_pass, PSO_COMPILE_CREATION))
 +    {
 +        if (!(vkd3d_atomic_increment_u32(&pso_stats_precompiled) & 255))
 +            pso_stats_report();
@@ -19575,7 +19782,7 @@ index 14f5250..6639646 100644
  HRESULT d3d12_pipeline_state_create_graphics(struct d3d12_device *device,
          const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, struct d3d12_pipeline_state **state)
  {
-@@ -3776,6 +4171,8 @@ HRESULT d3d12_pipeline_state_create_graphics(struct d3d12_device *device,
+@@ -3776,6 +4350,8 @@ HRESULT d3d12_pipeline_state_create_graphics(struct d3d12_device *device,
          return hr;
      }
  
@@ -19584,7 +19791,7 @@ index 14f5250..6639646 100644
      TRACE("Created graphics pipeline state %p.\n", object);
  
      *state = object;
-@@ -3817,6 +4214,9 @@ HRESULT d3d12_pipeline_state_create(struct d3d12_device *device,
+@@ -3817,6 +4393,9 @@ HRESULT d3d12_pipeline_state_create(struct d3d12_device *device,
          return hr;
      }
  
@@ -19594,7 +19801,7 @@ index 14f5250..6639646 100644
      TRACE("Created pipeline state %p.\n", object);
  
      *state = object;
-@@ -3955,9 +4355,9 @@ static bool d3d12_pipeline_state_put_pipeline_to_cache(struct d3d12_pipeline_sta
+@@ -3955,9 +4534,9 @@ static bool d3d12_pipeline_state_put_pipeline_to_cache(struct d3d12_pipeline_sta
      return compiled_pipeline;
  }
  
@@ -19602,11 +19809,11 @@ index 14f5250..6639646 100644
 +static VkPipeline d3d12_pipeline_state_get_or_create_pipeline_internal(struct d3d12_pipeline_state *state,
          D3D12_PRIMITIVE_TOPOLOGY topology, const uint32_t *strides, VkFormat dsv_format,
 -        VkRenderPass *vk_render_pass)
-+        VkRenderPass *vk_render_pass, bool precompile)
++        VkRenderPass *vk_render_pass, enum pso_compile_mode mode)
  {
      VkVertexInputBindingDescription bindings[D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT];
      const struct vkd3d_vk_device_procs *vk_procs = &state->device->vk_procs;
-@@ -4006,6 +4406,9 @@ VkPipeline d3d12_pipeline_state_get_or_create_pipeline(struct d3d12_pipeline_sta
+@@ -4006,6 +4585,9 @@ VkPipeline d3d12_pipeline_state_get_or_create_pipeline(struct d3d12_pipeline_sta
  
      VKD3D_ASSERT(d3d12_pipeline_state_is_graphics(state));
  
@@ -19616,7 +19823,7 @@ index 14f5250..6639646 100644
      memset(&pipeline_key, 0, sizeof(pipeline_key));
      pipeline_key.topology = topology;
  
-@@ -4035,6 +4438,10 @@ VkPipeline d3d12_pipeline_state_get_or_create_pipeline(struct d3d12_pipeline_sta
+@@ -4035,11 +4617,31 @@ VkPipeline d3d12_pipeline_state_get_or_create_pipeline(struct d3d12_pipeline_sta
          ++binding_count;
      }
  
@@ -19627,7 +19834,28 @@ index 14f5250..6639646 100644
      pipeline_key.dsv_format = dsv_format;
  
      if ((vk_pipeline = d3d12_pipeline_state_find_compiled_pipeline(state, &pipeline_key, vk_render_pass)))
-@@ -4125,11 +4532,26 @@ VkPipeline d3d12_pipeline_state_get_or_create_pipeline(struct d3d12_pipeline_sta
+         return vk_pipeline;
+ 
++    if (device->pso_async && mode == PSO_COMPILE_CREATION)
++    {
++        pso_async_enqueue(state, &pipeline_key, topology, strides, dsv_format);
++        return VK_NULL_HANDLE;
++    }
++    if (device->pso_async && mode == PSO_COMPILE_DRAW)
++    {
++        if (pso_async_wait(state, &pipeline_key))
++        {
++            if ((vk_pipeline = d3d12_pipeline_state_find_compiled_pipeline(state, &pipeline_key, vk_render_pass)))
++                return vk_pipeline;
++            if (graphics->compile_failed)
++                return VK_NULL_HANDLE;
++        }
++    }
++
+     input_desc.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+     input_desc.pNext = NULL;
+     input_desc.flags = 0;
+@@ -4125,11 +4727,26 @@ VkPipeline d3d12_pipeline_state_get_or_create_pipeline(struct d3d12_pipeline_sta
              1, &pipeline_desc, NULL, &vk_pipeline))) < 0)
      {
          WARN("Failed to create Vulkan graphics pipeline, vr %d.\n", vr);
@@ -19639,7 +19867,7 @@ index 14f5250..6639646 100644
  
      if (d3d12_pipeline_state_put_pipeline_to_cache(state, &pipeline_key, vk_pipeline, pipeline_desc.renderPass))
 +    {
-+        if (!precompile)
++        if (mode == PSO_COMPILE_DRAW)
 +        {
 +            d3d12_pipeline_state_learn_hint(state, topology, strides);
 +            if (pso_precompile_mode() == 2)
@@ -19654,7 +19882,7 @@ index 14f5250..6639646 100644
  
      /* Other thread compiled the pipeline before us. */
      VK_CALL(vkDestroyPipeline(device->vk_device, vk_pipeline, NULL));
-@@ -4139,6 +4561,14 @@ VkPipeline d3d12_pipeline_state_get_or_create_pipeline(struct d3d12_pipeline_sta
+@@ -4139,6 +4756,14 @@ VkPipeline d3d12_pipeline_state_get_or_create_pipeline(struct d3d12_pipeline_sta
      return vk_pipeline;
  }
  
@@ -19663,14 +19891,14 @@ index 14f5250..6639646 100644
 +        VkRenderPass *vk_render_pass)
 +{
 +    return d3d12_pipeline_state_get_or_create_pipeline_internal(state, topology, strides,
-+            dsv_format, vk_render_pass, false);
++            dsv_format, vk_render_pass, PSO_COMPILE_DRAW);
 +}
 +
  static int compile_hlsl_cs(const struct vkd3d_shader_code *hlsl, struct vkd3d_shader_code *dxbc)
  {
      struct vkd3d_shader_hlsl_source_info hlsl_info;
 diff --git a/libs/vkd3d/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/libs/vkd3d/vkd3d_private.h
-index 822e172..dc75369 100644
+index 822e172..c3e9ae8 100644
 --- a/libs/vkd3d/libs/vkd3d/vkd3d_private.h
 +++ b/libs/vkd3d/libs/vkd3d/vkd3d_private.h
 @@ -155,6 +155,7 @@ struct vkd3d_vulkan_info
@@ -19708,7 +19936,7 @@ index 822e172..dc75369 100644
  
      VkVertexInputAttributeDescription attributes[D3D12_VS_INPUT_REGISTER_COUNT];
      VkVertexInputRate input_rates[D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT];
-@@ -1062,6 +1069,14 @@ struct d3d12_graphics_pipeline_state
+@@ -1062,6 +1069,17 @@ struct d3d12_graphics_pipeline_state
      struct list compiled_pipelines;
  
      bool xfb_enabled;
@@ -19720,10 +19948,13 @@ index 822e172..dc75369 100644
 +    uint64_t layout_hash;
 +    D3D12_PRIMITIVE_TOPOLOGY_TYPE topology_type;
 +    uint8_t precompile_status; /* for VKD3D_BARRIQUE_PSO_PRECOMPILE=stats */
++    /* Barrique: pipeline keys queued for asynchronous compilation, under the
++     * device's pso_async mutex (see state.c) */
++    struct list pending_compiles;
  };
  
  static inline unsigned int dsv_attachment_mask(const struct d3d12_graphics_pipeline_state *graphics)
-@@ -1101,6 +1116,7 @@ struct d3d12_pipeline_state
+@@ -1101,6 +1119,7 @@ struct d3d12_pipeline_state
  
      ID3D12RootSignature *implicit_root_signature;
      struct d3d12_device *device;
@@ -19731,7 +19962,7 @@ index 822e172..dc75369 100644
  
      struct vkd3d_private_store private_store;
  };
-@@ -1228,6 +1244,11 @@ struct d3d12_command_allocator
+@@ -1228,6 +1247,11 @@ struct d3d12_command_allocator
      struct d3d12_command_list *current_command_list;
      struct d3d12_device *device;
  
@@ -19743,7 +19974,7 @@ index 822e172..dc75369 100644
      struct vkd3d_private_store private_store;
  };
  
-@@ -1289,13 +1310,37 @@ struct vkd3d_resource_list
+@@ -1289,13 +1313,37 @@ struct vkd3d_resource_list
  };
  
  /* ID3D12CommandList */
@@ -19781,16 +20012,18 @@ index 822e172..dc75369 100644
  
      bool is_recording;
      bool is_valid;
-@@ -1522,6 +1567,8 @@ struct vkd3d_null_resources
+@@ -1522,6 +1570,10 @@ struct vkd3d_null_resources
  };
  
  HRESULT vkd3d_init_null_resources(struct vkd3d_null_resources *null_resources, struct d3d12_device *device);
++void vkd3d_pso_async_init(struct d3d12_device *device);
++void vkd3d_pso_async_cleanup(struct d3d12_device *device);
 +void vkd3d_init_srv_shift_views(struct d3d12_device *device);
 +void vkd3d_destroy_srv_shift_views(struct d3d12_device *device);
  void vkd3d_destroy_null_resources(struct vkd3d_null_resources *null_resources, struct d3d12_device *device);
  
  struct vkd3d_format_compatibility_list
-@@ -1599,6 +1646,12 @@ struct d3d12_device
+@@ -1599,6 +1651,12 @@ struct d3d12_device
      struct vkd3d_vk_descriptor_heap_layout vk_descriptor_heap_layouts[VKD3D_SET_INDEX_COUNT];
      bool use_vk_heaps;
  
@@ -19803,11 +20036,12 @@ index 822e172..dc75369 100644
      struct d3d12_descriptor_heap **heaps;
      size_t heap_capacity;
      size_t heap_count;
-@@ -1610,6 +1663,7 @@ struct d3d12_device
+@@ -1610,6 +1668,8 @@ struct d3d12_device
      struct vkd3d_mutex pipeline_cache_mutex;
      struct vkd3d_render_pass_cache render_pass_cache;
      VkPipelineCache vk_pipeline_cache;
 +    struct vkd3d_pso_hint *pso_hints; /* Barrique, under pipeline_cache_mutex */
++    struct vkd3d_pso_async *pso_async; /* Barrique, see state.c */
  
      VkPhysicalDeviceMemoryProperties memory_properties;
  
