@@ -2773,7 +2773,7 @@ index 996f1bb..e560718 100644
   *		RtlWalkFrameChain (NTDLL.@)
   */
 diff --git a/dlls/ntdll/signal_arm64ec.c b/dlls/ntdll/signal_arm64ec.c
-index ee2936e..6325851 100644
+index ee2936e..d49b31c 100644
 --- a/dlls/ntdll/signal_arm64ec.c
 +++ b/dlls/ntdll/signal_arm64ec.c
 @@ -37,6 +37,7 @@
@@ -2916,7 +2916,7 @@ index ee2936e..6325851 100644
      return NULL;
  }
  
-@@ -1447,6 +1484,21 @@ BOOLEAN WINAPI RtlIsEcCode( ULONG_PTR ptr )
+@@ -1447,6 +1484,13 @@ BOOLEAN WINAPI RtlIsEcCode( ULONG_PTR ptr )
  {
      const UINT64 *map = (const UINT64 *)NtCurrentTeb()->Peb->EcCodeBitMap;
      ULONG_PTR page = ptr / page_size;
@@ -2924,21 +2924,13 @@ index ee2936e..6325851 100644
 +    /* Barrique: the bitmap covers the user address space only. Unwinding obfuscated
 +     * x64 code (Hogwarts Legacy's anti-tamper) yields garbage pcs, and reading past
 +     * the bitmap faulted inside the exception dispatcher, recursively, until the
-+     * stack overflowed. */
++     * stack overflowed. (Checking that ptr is committed memory too, with
++     * NtQueryVirtualMemory, cost a game's main thread a fifth of its time.) */
 +    if (ptr > 0x7fffffffffff) return FALSE;
-+    /* the map isn't readable everywhere in the VM either: code is in committed
-+     * memory, look the map up only for that */
-+    {
-+        MEMORY_BASIC_INFORMATION info;
-+
-+        if (NtQueryVirtualMemory( NtCurrentProcess(), (void *)ptr, MemoryBasicInformation,
-+                                  &info, sizeof(info), NULL ) || info.State != MEM_COMMIT)
-+            return FALSE;
-+    }
      return (map[page / 64] >> (page & 63)) & 1;
  }
  
-@@ -1887,16 +1939,6 @@ BOOLEAN WINAPI RtlIsProcessorFeaturePresent( UINT feature )
+@@ -1887,16 +1931,6 @@ BOOLEAN WINAPI RtlIsProcessorFeaturePresent( UINT feature )
  }
  
  
