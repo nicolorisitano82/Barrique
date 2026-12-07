@@ -1,0 +1,84 @@
+MoltenVK: concurrent compute encoder for vkCmdDispatch (MVK_BARRIQUE_CONCURRENT_COMPUTE=0 off).
+
+Dispatches overlap as Vulkan allows unless a pipeline barrier separates them;
+a compute-to-compute memory or buffer barrier becomes a memory barrier inside
+the encoder instead of a new encoder. Games issue hundreds of small dispatches
+per frame with a UAV barrier between most of them.
+
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.h
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.h
+@@ -367,6 +367,13 @@
+ 	id<MTLComputeCommandEncoder> getMTLComputeEncoder(MVKCommandUse cmdUse);
+ 
+ 	/**
++	 * Barrique: if the current Metal encoder is the concurrent compute encoder of
++	 * vkCmdDispatch, encodes a memory barrier in it and returns true; the caller
++	 * then needn't end the encoder for a compute-to-compute dependency.
++	 */
++	bool encodeConcurrentComputeBarrier();
++
++	/**
+ 	 * Returns the current Metal BLIT encoder for the specified use,
+      * which determines the label assigned to the returned encoder.
+ 	 *
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.mm
+@@ -1071,10 +1071,33 @@
+ 	encodeTimestampStageCounterSamples();
+ }
+ 
++/* Barrique: vkCmdDispatch uses a concurrent compute encoder, so small dispatches
++ * overlap as they may in Vulkan (and D3D12) unless a pipeline barrier separates
++ * them, which then becomes a memory barrier inside the encoder instead of a new
++ * encoder; a game issues hundreds of dispatches per frame, most of them small.
++ * MVK_BARRIQUE_CONCURRENT_COMPUTE=0 restores serial encoders. */
++static bool barriqueConcurrentCompute() {
++	static int enabled = -1;
++	if (enabled < 0) {
++		const char* env = getenv("MVK_BARRIQUE_CONCURRENT_COMPUTE");
++		enabled = !(env && env[0] == '0');
++	}
++	return enabled;
++}
++
++bool MVKCommandEncoder::encodeConcurrentComputeBarrier() {
++	if (!barriqueConcurrentCompute() || _mtlRenderEncoder || _mtlBlitEncoder || !_mtlComputeEncoder ||
++		_mtlComputeEncoderUse != kMVKCommandUseDispatch) { return false; }
++	[_mtlComputeEncoder memoryBarrierWithScope: MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
++	return true;
++}
++
+ static MTLDispatchType getDispatchType(MVKCommandUse use) {
+ 	switch (use) {
+ 		case kMVKCommandUseAccumOcclusionQuery:
+ 			return MTLDispatchTypeConcurrent;
++		case kMVKCommandUseDispatch:
++			return barriqueConcurrentCompute() ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial;
+ 		default:
+ 			return MTLDispatchTypeSerial;
+ 	}
+--- a/MoltenVK/MoltenVK/Commands/MVKCmdPipeline.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCmdPipeline.mm
+@@ -157,7 +157,21 @@
+ 	}
+ #endif
+ 
+-	if (!cmdEncoder->_mtlRenderEncoder && cmdEncoder->isUsingMetalArgumentBuffers() && cmdEncoder->getDevice()->hasResidencySet()) {
++	// Barrique: a dependency between compute shaders only, inside the concurrent
++	// dispatch encoder, is a memory barrier in that encoder (see getDispatchType())
++	bool computeOnly = true;
++	for (auto& b : _barriers) {
++		const VkPipelineStageFlags2 computeStages = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT |
++													VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT;
++		if ((b.srcStageMask & ~computeStages) || (b.dstStageMask & ~(computeStages | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT)) ||
++			b.type == MVKPipelineBarrier::Image) {
++			computeOnly = false;
++			break;
++		}
++	}
++	if (computeOnly && cmdEncoder->encodeConcurrentComputeBarrier()) {
++		// nothing else: the encoder stays open
++	} else if (!cmdEncoder->_mtlRenderEncoder && cmdEncoder->isUsingMetalArgumentBuffers() && cmdEncoder->getDevice()->hasResidencySet()) {
+ 		cmdEncoder->endCurrentMetalEncoding();
+ 
+ 		for (auto& b : _barriers) {

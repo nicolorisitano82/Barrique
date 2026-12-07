@@ -20672,7 +20672,7 @@ index f1491cb..7525ce6 100644
              gpu_address - resource->gpu_address, VK_WHOLE_SIZE, vk_buffer_view);
  }
 diff --git a/libs/vkd3d/libs/vkd3d/state.c b/libs/vkd3d/libs/vkd3d/state.c
-index 14f5250..21aff40 100644
+index 14f5250..6345cab 100644
 --- a/libs/vkd3d/libs/vkd3d/state.c
 +++ b/libs/vkd3d/libs/vkd3d/state.c
 @@ -95,6 +95,8 @@ static void d3d12_root_signature_cleanup(struct d3d12_root_signature *root_signa
@@ -21133,7 +21133,7 @@ index 14f5250..21aff40 100644
  
      if (FAILED(hr = vkd3d_private_store_init(&state->private_store)))
          goto fail;
-@@ -3758,6 +4002,395 @@ fail:
+@@ -3758,6 +4002,451 @@ fail:
      return hr;
  }
  
@@ -21427,6 +21427,62 @@ index 14f5250..21aff40 100644
 +    vkd3d_mutex_unlock(&async->mutex);
 +}
 +
++static VkPipeline d3d12_pipeline_state_find_compiled_pipeline(const struct d3d12_pipeline_state *state,
++        const struct vkd3d_pipeline_key *key, VkRenderPass *vk_render_pass);
++
++/* Barrique: VKD3D_BARRIQUE_PSO_SKIP=0 waits for every pipeline. Draws are skipped
++ * only with a depth/stencil target: the scene's geometry and effects. Passes
++ * without one generate textures, LUTs, post-processing and UI, whose results a
++ * game may keep, so they always wait. */
++static bool pso_skip_allowed(const struct d3d12_pipeline_state *state, VkFormat dsv_format)
++{
++    static int enabled = -1;
++
++    if (enabled < 0)
++    {
++        const char *env = getenv("VKD3D_BARRIQUE_PSO_SKIP");
++        enabled = !(env && !strcmp(env, "0"));
++    }
++    return enabled && (dsv_format != VK_FORMAT_UNDEFINED || state->u.graphics.dsv_format != VK_FORMAT_UNDEFINED);
++}
++
++static uint32_t pso_stats_skips;
++
++static void pso_stats_report_skip(void)
++{
++    uint32_t n = vkd3d_atomic_increment_u32(&pso_stats_skips);
++
++    if (pso_precompile_mode() == 2 && !(n & 255))
++        ERR("Barrique PSO: %u draws skipped while their pipeline compiled.\n", n);
++}
++
++/* true if the pipeline is still compiling: already queued, or queued now */
++static bool pso_async_pending_or_enqueue(struct d3d12_pipeline_state *state, const struct vkd3d_pipeline_key *key,
++        D3D12_PRIMITIVE_TOPOLOGY topology, const uint32_t *strides, VkFormat dsv_format)
++{
++    struct vkd3d_pso_async *async = state->device->pso_async;
++    VkRenderPass vk_render_pass;
++    bool pending;
++
++    vkd3d_mutex_lock(&async->mutex);
++    pending = !!pso_async_find_pending(state, key);
++    vkd3d_mutex_unlock(&async->mutex);
++    if (pending)
++        return true;
++    /* compiled meanwhile? */
++    if (d3d12_pipeline_state_find_compiled_pipeline(state, key, &vk_render_pass))
++        return false;
++    if (state->u.graphics.compile_failed)
++        return false;
++    /* remember the variant, so later PSOs with this input layout precompile it */
++    d3d12_pipeline_state_learn_hint(state, topology, strides);
++    pso_async_enqueue(state, key, topology, strides, dsv_format);
++    vkd3d_mutex_lock(&async->mutex);
++    pending = !!pso_async_find_pending(state, key);
++    vkd3d_mutex_unlock(&async->mutex);
++    return pending;
++}
++
 +/* returns whether the pipeline was pending */
 +static bool pso_async_wait(struct d3d12_pipeline_state *state, const struct vkd3d_pipeline_key *key)
 +{
@@ -21529,7 +21585,7 @@ index 14f5250..21aff40 100644
  HRESULT d3d12_pipeline_state_create_graphics(struct d3d12_device *device,
          const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, struct d3d12_pipeline_state **state)
  {
-@@ -3776,6 +4409,8 @@ HRESULT d3d12_pipeline_state_create_graphics(struct d3d12_device *device,
+@@ -3776,6 +4465,8 @@ HRESULT d3d12_pipeline_state_create_graphics(struct d3d12_device *device,
          return hr;
      }
  
@@ -21538,7 +21594,7 @@ index 14f5250..21aff40 100644
      TRACE("Created graphics pipeline state %p.\n", object);
  
      *state = object;
-@@ -3817,6 +4452,9 @@ HRESULT d3d12_pipeline_state_create(struct d3d12_device *device,
+@@ -3817,6 +4508,9 @@ HRESULT d3d12_pipeline_state_create(struct d3d12_device *device,
          return hr;
      }
  
@@ -21548,7 +21604,7 @@ index 14f5250..21aff40 100644
      TRACE("Created pipeline state %p.\n", object);
  
      *state = object;
-@@ -3955,9 +4593,9 @@ static bool d3d12_pipeline_state_put_pipeline_to_cache(struct d3d12_pipeline_sta
+@@ -3955,9 +4649,9 @@ static bool d3d12_pipeline_state_put_pipeline_to_cache(struct d3d12_pipeline_sta
      return compiled_pipeline;
  }
  
@@ -21560,7 +21616,7 @@ index 14f5250..21aff40 100644
  {
      VkVertexInputBindingDescription bindings[D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT];
      const struct vkd3d_vk_device_procs *vk_procs = &state->device->vk_procs;
-@@ -3974,6 +4612,7 @@ VkPipeline d3d12_pipeline_state_get_or_create_pipeline(struct d3d12_pipeline_sta
+@@ -3974,6 +4668,7 @@ VkPipeline d3d12_pipeline_state_get_or_create_pipeline(struct d3d12_pipeline_sta
      VkPipeline vk_pipeline;
      unsigned int i;
      uint32_t mask;
@@ -21568,7 +21624,7 @@ index 14f5250..21aff40 100644
      VkResult vr;
      HRESULT hr;
  
-@@ -4006,6 +4645,9 @@ VkPipeline d3d12_pipeline_state_get_or_create_pipeline(struct d3d12_pipeline_sta
+@@ -4006,6 +4701,9 @@ VkPipeline d3d12_pipeline_state_get_or_create_pipeline(struct d3d12_pipeline_sta
  
      VKD3D_ASSERT(d3d12_pipeline_state_is_graphics(state));
  
@@ -21578,7 +21634,7 @@ index 14f5250..21aff40 100644
      memset(&pipeline_key, 0, sizeof(pipeline_key));
      pipeline_key.topology = topology;
  
-@@ -4035,11 +4677,31 @@ VkPipeline d3d12_pipeline_state_get_or_create_pipeline(struct d3d12_pipeline_sta
+@@ -4035,11 +4733,44 @@ VkPipeline d3d12_pipeline_state_get_or_create_pipeline(struct d3d12_pipeline_sta
          ++binding_count;
      }
  
@@ -21596,6 +21652,19 @@ index 14f5250..21aff40 100644
 +        pso_async_enqueue(state, &pipeline_key, topology, strides, dsv_format);
 +        return VK_NULL_HANDLE;
 +    }
++    if (device->pso_async && mode == PSO_COMPILE_DRAW && pso_skip_allowed(state, dsv_format))
++    {
++        /* Barrique: a scene draw whose pipeline isn't ready is left out (the
++         * object shows a few frames later) rather than stalling the frame on
++         * the Metal compiler; the pipeline compiles on a worker meanwhile. */
++        if (pso_async_pending_or_enqueue(state, &pipeline_key, topology, strides, dsv_format))
++        {
++            pso_stats_report_skip();
++            return VK_NULL_HANDLE;
++        }
++        if ((vk_pipeline = d3d12_pipeline_state_find_compiled_pipeline(state, &pipeline_key, vk_render_pass)))
++            return vk_pipeline;
++    }
 +    if (device->pso_async && mode == PSO_COMPILE_DRAW)
 +    {
 +        if (pso_async_wait(state, &pipeline_key))
@@ -21610,7 +21679,7 @@ index 14f5250..21aff40 100644
      input_desc.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
      input_desc.pNext = NULL;
      input_desc.flags = 0;
-@@ -4121,15 +4783,46 @@ VkPipeline d3d12_pipeline_state_get_or_create_pipeline(struct d3d12_pipeline_sta
+@@ -4121,15 +4852,46 @@ VkPipeline d3d12_pipeline_state_get_or_create_pipeline(struct d3d12_pipeline_sta
  
      *vk_render_pass = pipeline_desc.renderPass;
  
@@ -21659,7 +21728,7 @@ index 14f5250..21aff40 100644
  
      /* Other thread compiled the pipeline before us. */
      VK_CALL(vkDestroyPipeline(device->vk_device, vk_pipeline, NULL));
-@@ -4139,6 +4832,14 @@ VkPipeline d3d12_pipeline_state_get_or_create_pipeline(struct d3d12_pipeline_sta
+@@ -4139,6 +4901,14 @@ VkPipeline d3d12_pipeline_state_get_or_create_pipeline(struct d3d12_pipeline_sta
      return vk_pipeline;
  }
  
