@@ -30,7 +30,11 @@ for f in ${(k)sums}; do
 done
 
 unpack() { rm -rf $2; mkdir -p $2; tar xzf $dl/$1 -C $2 --strip-components 1; }
-[[ -f $S/MoltenVK.xcodeproj/project.pbxproj || -d $S/MoltenVK ]] || unpack MoltenVK-v1.4.2.tar.gz $S
+if [[ ! -f $S/MoltenVK.xcodeproj/project.pbxproj && ! -d $S/MoltenVK ]]; then
+    unpack MoltenVK-v1.4.2.tar.gz $S
+    # Barrique changes (patches/moltenvk), applied once to the fresh tree
+    for p in ${0:A:h}/../patches/moltenvk/*.patch(N); do patch -d $S -p1 < $p; done
+fi
 E=$S/External
 mkdir -p $E
 unpack cereal-a56bad8b.tar.gz         $E/cereal

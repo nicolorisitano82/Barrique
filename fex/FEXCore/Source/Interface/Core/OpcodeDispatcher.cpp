@@ -1247,6 +1247,24 @@ void OpDispatchBuilder::MOVSegOp(OpcodeArgs, bool ToSeg) {
   // The loads here also load the selector, NOT the base
 
   if (ToSeg) {
+    // Barrique: fail before loading the source. A decode failure ends the block before
+    // this instruction, so it is decoded again from fresh bytes, but any IR already
+    // emitted for it stays in the block: the load ran on bytes an earlier instruction
+    // of the same block had just rewritten (Hogwarts Legacy's anti-tamper decrypts the
+    // instruction after an xor this way) and faulted on a garbage address.
+    if (Is64BitMode) {
+      switch (Op->Dest.Data.GPR.GPR) {
+      case FEXCore::X86State::REG_RBP: // GS
+      case FEXCore::X86State::REG_R13: // GS
+      case FEXCore::X86State::REG_RSP: // FS
+      case FEXCore::X86State::REG_R12: // FS
+        LogMan::Msg::EFmt("We don't support modifying FS/GS selector in 64bit mode!");
+        DecodeFailure = true;
+        return;
+      default: break;
+      }
+    }
+
     Ref Src = LoadSourceGPR_WithOpSize(Op, Op->Src[0], OpSize::i16Bit, Op->Flags);
 
     switch (Op->Dest.Data.GPR.GPR) {

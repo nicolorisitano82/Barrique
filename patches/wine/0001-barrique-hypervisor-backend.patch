@@ -2202,6 +2202,420 @@ index 4c43b77..42ecb50 100644
  	unix/sync.c \
  	unix/syscall.c \
  	unix/system.c \
+diff --git a/dlls/ntdll/exception.c b/dlls/ntdll/exception.c
+index 1fbc35d..84ad897 100644
+--- a/dlls/ntdll/exception.c
++++ b/dlls/ntdll/exception.c
+@@ -619,13 +619,19 @@ static const struct context_copy_range copy_ranges_x86[] =
+     {0x2cc,    0},
+ };
+ 
++static const struct context_copy_range copy_ranges_arm64[] =
++{
++    {0x4, 0x1}, {0x8, 0x2}, {0x98, 0x10}, {0xa0, 0x2}, {0xf0, 0x1}, {0x110, 0x44}, {0x210, 0x84},
++    {0x310, 0x44}, {0x318, 0x8}, {0x390, 0}
++};
++
+ static const struct context_parameters
+ {
+     ULONG arch_flag;
+     ULONG supported_flags;
++    ULONG xstate_flag;
+     ULONG context_size;    /* sizeof(CONTEXT) */
+     ULONG legacy_size;     /* Legacy context size */
+-    ULONG context_ex_size; /* sizeof(CONTEXT_EX) */
+     ULONG alignment;       /* Used when computing size of context. */
+     ULONG true_alignment;  /* Used for actual alignment. */
+     ULONG flags_offset;
+@@ -635,53 +641,84 @@ arch_context_parameters[] =
+ {
+     {
+         CONTEXT_AMD64,
+-        0xd8000000 | CONTEXT_AMD64_ALL | CONTEXT_AMD64_XSTATE,
++        0xf8000000 | CONTEXT_AMD64_ALL | CONTEXT_AMD64_XSTATE,
++        CONTEXT_AMD64_XSTATE & ~CONTEXT_AMD64,
+         sizeof(AMD64_CONTEXT),
+         sizeof(AMD64_CONTEXT),
+-        0x20,
+-        7,
++        15,
+         TYPE_ALIGNMENT(AMD64_CONTEXT) - 1,
+         offsetof(AMD64_CONTEXT,ContextFlags),
+         copy_ranges_amd64
+     },
+     {
+         CONTEXT_i386,
+-        0xd8000000 | CONTEXT_I386_ALL | CONTEXT_I386_XSTATE,
++        0xf8000000 | CONTEXT_I386_ALL | CONTEXT_I386_XSTATE,
++        CONTEXT_I386_XSTATE & ~CONTEXT_i386,
+         sizeof(I386_CONTEXT),
+         offsetof(I386_CONTEXT,ExtendedRegisters),
+-        0x18,
+         3,
+         TYPE_ALIGNMENT(I386_CONTEXT) - 1,
+         offsetof(I386_CONTEXT,ContextFlags),
+         copy_ranges_x86
+     },
++    {
++        CONTEXT_ARM64,
++        0xf8000000 | CONTEXT_ARM64_ALL | CONTEXT_ARM64_XSTATE | CONTEXT_ARM64_X18,
++        CONTEXT_ARM64_XSTATE & ~CONTEXT_ARM64,
++        sizeof(ARM64_NT_CONTEXT),
++        sizeof(ARM64_NT_CONTEXT),
++        15,
++        TYPE_ALIGNMENT(ARM64_NT_CONTEXT) - 1,
++        offsetof(ARM64_NT_CONTEXT,ContextFlags),
++        copy_ranges_arm64
++    },
+ };
+ 
+-static const struct context_parameters *context_get_parameters( ULONG context_flags )
++static const ULONG context_ex_size = 0x20; /* XState functions use a 0x20-byte CONTEXT_EX even on 32-bit */
++
++static const struct context_parameters *context_get_parameters( ULONG context_flags, const XSTATE_CONFIGURATION **xstate_config )
+ {
+     unsigned int i;
+ 
+     for (i = 0; i < ARRAY_SIZE(arch_context_parameters); ++i)
+     {
+         if (context_flags & arch_context_parameters[i].arch_flag)
+-            return context_flags & ~arch_context_parameters[i].supported_flags ? NULL : &arch_context_parameters[i];
++        {
++            const struct context_parameters *p = &arch_context_parameters[i];
++            if (context_flags & ~p->supported_flags) return NULL;
++            if (p->arch_flag == CONTEXT_ARM64) *xstate_config = &user_shared_data->XStateArm64;
++            else *xstate_config = &user_shared_data->XState;
++            return p;
++        }
+     }
+     return NULL;
+ }
+ 
++static XSTATE_CONFIGURATION *get_xstate_config(void)
++{
++#if defined(__aarch64__)
++    return &user_shared_data->XStateArm64;
++#elif defined(__arm__)
++    static XSTATE_CONFIGURATION empty_config;
++    return &empty_config;
++#else
++    return &user_shared_data->XState;
++#endif
++}
++
+ /* offset is from the start of XSAVE_AREA_HEADER. */
+-static int next_compacted_xstate_offset( int off, UINT64 compaction_mask, int feature_idx )
++static int next_compacted_xstate_offset( const XSTATE_CONFIGURATION *xstate_config, int off, UINT64 compaction_mask, int feature_idx )
+ {
+     const UINT64 feature_mask = (UINT64)1 << feature_idx;
+ 
+-    if (compaction_mask & feature_mask) off += user_shared_data->XState.Features[feature_idx].Size;
+-    if (user_shared_data->XState.AlignedFeatures & (feature_mask << 1))
++    if (compaction_mask & feature_mask) off += xstate_config->Features[feature_idx].Size;
++    if (xstate_config->AlignedFeatures & (feature_mask << 1))
+         off = (off + 63) & ~63;
+     return off;
+ }
+ 
+ /* size includes XSAVE_AREA_HEADER but not XSAVE_FORMAT (legacy save area). */
+-static int xstate_get_compacted_size( UINT64 mask )
++static int xstate_get_compacted_size( const XSTATE_CONFIGURATION *xstate_config, UINT64 mask )
+ {
+     UINT64 compaction_mask;
+     unsigned int i;
+@@ -693,15 +730,15 @@ static int xstate_get_compacted_size( UINT64 mask )
+     i = 2;
+     while (mask)
+     {
+-        if (mask == 1) return off + user_shared_data->XState.Features[i].Size;
+-        off = next_compacted_xstate_offset( off, compaction_mask, i );
++        if (mask == 1) return off + xstate_config->Features[i].Size;
++        off = next_compacted_xstate_offset( xstate_config, off, compaction_mask, i );
+         mask >>= 1;
+         ++i;
+     }
+     return off;
+ }
+ 
+-static int xstate_get_size( UINT64 mask )
++static int xstate_get_size( const XSTATE_CONFIGURATION *xstate_config, UINT64 mask )
+ {
+     unsigned int i;
+ 
+@@ -713,39 +750,49 @@ static int xstate_get_size( UINT64 mask )
+         mask >>= 1;
+         ++i;
+     }
+-    return user_shared_data->XState.Features[i].Offset + user_shared_data->XState.Features[i].Size - sizeof(XSAVE_FORMAT);
++    return xstate_config->Features[i].Offset + xstate_config->Features[i].Size - sizeof(XSAVE_FORMAT);
+ }
+ 
++
++/**********************************************************************
++ *              RtlGetEnabledExtendedFeatures   (NTDLL.@)
++ */
++ULONG64 WINAPI RtlGetEnabledExtendedFeatures(ULONG64 feature_mask)
++{
++    return get_xstate_config()->EnabledFeatures & feature_mask;
++}
++
++
+ /**********************************************************************
+  *              RtlGetExtendedContextLength2    (NTDLL.@)
+  */
+ NTSTATUS WINAPI RtlGetExtendedContextLength2( ULONG context_flags, ULONG *length, ULONG64 compaction_mask )
+ {
++    const XSTATE_CONFIGURATION *xstate_config;
+     const struct context_parameters *p;
+-    ULONG64 supported_mask;
+     ULONG64 size;
+ 
+     TRACE( "context_flags %#lx, length %p, compaction_mask %s.\n", context_flags, length,
+             wine_dbgstr_longlong(compaction_mask) );
+ 
+-    if (!(p = context_get_parameters( context_flags )))
++    if (!(p = context_get_parameters( context_flags, &xstate_config )))
+         return STATUS_INVALID_PARAMETER;
+ 
+-    if (!(context_flags & 0x40))
++    if (!(context_flags & p->xstate_flag))
+     {
+-        *length = p->context_size + p->context_ex_size + p->alignment;
++        *length = p->context_size + context_ex_size + p->alignment;
+         return STATUS_SUCCESS;
+     }
+ 
+-    if (!(supported_mask = RtlGetEnabledExtendedFeatures( ~(ULONG64)0) ))
++    if (!xstate_config->EnabledFeatures)
+         return STATUS_NOT_SUPPORTED;
+ 
+-    size = p->context_size + p->context_ex_size + 63;
++    size = p->context_size + context_ex_size + 63;
+ 
+-    compaction_mask &= supported_mask & ~(ULONG64)3;
+-    if (user_shared_data->XState.CompactionEnabled) size += xstate_get_compacted_size( compaction_mask );
+-    else if (compaction_mask)                       size += xstate_get_size( compaction_mask );
+-    else                                            size += sizeof(XSAVE_AREA_HEADER);
++    compaction_mask &= xstate_config->EnabledFeatures & ~(ULONG64)3;
++    if (xstate_config->CompactionEnabled) size += xstate_get_compacted_size( xstate_config, compaction_mask );
++    else if (compaction_mask)             size += xstate_get_size( xstate_config, compaction_mask );
++    else                                  size += sizeof(XSAVE_AREA_HEADER);
+ 
+     *length = size;
+     return STATUS_SUCCESS;
+@@ -767,17 +814,17 @@ NTSTATUS WINAPI RtlGetExtendedContextLength( ULONG context_flags, ULONG *length
+ NTSTATUS WINAPI RtlInitializeExtendedContext2( void *context, ULONG context_flags, CONTEXT_EX **context_ex,
+         ULONG64 compaction_mask )
+ {
++    const XSTATE_CONFIGURATION *xstate_config;
+     const struct context_parameters *p;
+-    ULONG64 supported_mask = 0;
+     CONTEXT_EX *c_ex;
+ 
+     TRACE( "context %p, context_flags %#lx, context_ex %p, compaction_mask %s.\n",
+             context, context_flags, context_ex, wine_dbgstr_longlong(compaction_mask));
+ 
+-    if (!(p = context_get_parameters( context_flags )))
++    if (!(p = context_get_parameters( context_flags, &xstate_config )))
+         return STATUS_INVALID_PARAMETER;
+ 
+-    if ((context_flags & 0x40) && !(supported_mask = RtlGetEnabledExtendedFeatures( ~(ULONG64)0 )))
++    if ((context_flags & p->xstate_flag) && !xstate_config->EnabledFeatures)
+         return STATUS_NOT_SUPPORTED;
+ 
+     context = (void *)(((ULONG_PTR)context + p->true_alignment) & ~(ULONG_PTR)p->true_alignment);
+@@ -787,32 +834,32 @@ NTSTATUS WINAPI RtlInitializeExtendedContext2( void *context, ULONG context_flag
+     c_ex->Legacy.Offset = c_ex->All.Offset = -(LONG)p->context_size;
+     c_ex->Legacy.Length = context_flags & 0x20 ? p->context_size : p->legacy_size;
+ 
+-    if (context_flags & 0x40)
++    if (context_flags & p->xstate_flag)
+     {
+         XSTATE *xs;
+ 
+-        compaction_mask &= supported_mask;
++        compaction_mask &= xstate_config->EnabledFeatures;
+ 
+-        xs = (XSTATE *)(((ULONG_PTR)c_ex + p->context_ex_size + 63) & ~(ULONG_PTR)63);
++        xs = (XSTATE *)(((ULONG_PTR)c_ex + context_ex_size + 63) & ~(ULONG_PTR)63);
+ 
+         c_ex->XState.Offset = (ULONG_PTR)xs - (ULONG_PTR)c_ex;
+-        compaction_mask &= supported_mask;
++        compaction_mask &= xstate_config->EnabledFeatures;
+ 
+-        if (user_shared_data->XState.CompactionEnabled) c_ex->XState.Length = xstate_get_compacted_size( compaction_mask );
+-        else if (compaction_mask & ~(ULONG64)3)         c_ex->XState.Length = xstate_get_size( compaction_mask );
+-        else                                            c_ex->XState.Length = sizeof(XSAVE_AREA_HEADER);
++        if (xstate_config->CompactionEnabled)   c_ex->XState.Length = xstate_get_compacted_size( xstate_config, compaction_mask );
++        else if (compaction_mask & ~(ULONG64)3) c_ex->XState.Length = xstate_get_size( xstate_config, compaction_mask );
++        else                                    c_ex->XState.Length = sizeof(XSAVE_AREA_HEADER);
+ 
+         memset( xs, 0, c_ex->XState.Length );
+-        if (user_shared_data->XState.CompactionEnabled)
++        if (xstate_config->CompactionEnabled)
+             xs->CompactionMask = ((ULONG64)1 << 63) | compaction_mask;
+ 
+         c_ex->All.Length = p->context_size + c_ex->XState.Offset + c_ex->XState.Length;
+     }
+     else
+     {
+-        c_ex->XState.Offset = 25; /* According to the tests, it is just 25 if CONTEXT_XSTATE is not specified. */
++        c_ex->XState.Offset = 33; /* According to the tests, it is just 33 if CONTEXT_XSTATE is not specified. */
+         c_ex->XState.Length = 0;
+-        c_ex->All.Length = p->context_size + 24; /* sizeof(CONTEXT_EX) minus 8 alignment bytes on x64. */
++        c_ex->All.Length = p->context_size + context_ex_size;
+     }
+ 
+     return STATUS_SUCCESS;
+@@ -847,12 +894,6 @@ void * WINAPI RtlLocateExtendedFeature2( CONTEXT_EX *context_ex, ULONG feature_i
+         return NULL;
+     }
+ 
+-    if (xstate_config != &user_shared_data->XState)
+-    {
+-        FIXME( "Custom xstate configuration is not supported.\n" );
+-        return NULL;
+-    }
+-
+     if (feature_id < 2 || feature_id >= 64)
+         return NULL;
+ 
+@@ -866,7 +907,7 @@ void * WINAPI RtlLocateExtendedFeature2( CONTEXT_EX *context_ex, ULONG feature_i
+         if (!(xs->CompactionMask & feature_mask)) return NULL;
+         offset = sizeof(XSAVE_AREA_HEADER);
+         for (i = 2; i < feature_id; ++i)
+-            offset = next_compacted_xstate_offset( offset, xs->CompactionMask, i );
++            offset = next_compacted_xstate_offset( xstate_config, offset, xs->CompactionMask, i );
+     }
+     else
+     {
+@@ -887,7 +928,7 @@ void * WINAPI RtlLocateExtendedFeature2( CONTEXT_EX *context_ex, ULONG feature_i
+ void * WINAPI RtlLocateExtendedFeature( CONTEXT_EX *context_ex, ULONG feature_id,
+         ULONG *length )
+ {
+-    return RtlLocateExtendedFeature2( context_ex, feature_id, &user_shared_data->XState, length );
++    return RtlLocateExtendedFeature2( context_ex, feature_id, get_xstate_config(), length );
+ }
+ 
+ /**********************************************************************
+@@ -954,47 +995,33 @@ static void context_copy_ranges( BYTE *d, DWORD context_flags, BYTE *s, const st
+  */
+ NTSTATUS WINAPI RtlCopyContext( CONTEXT *dst, DWORD context_flags, CONTEXT *src )
+ {
+-    DWORD context_size, arch_flag, flags_offset, dst_flags, src_flags;
+-    static const DWORD arch_mask = CONTEXT_i386 | CONTEXT_AMD64;
++    DWORD dst_flags, src_flags;
++    static const DWORD arch_mask = CONTEXT_i386 | CONTEXT_AMD64 | CONTEXT_ARM64;
++    const XSTATE_CONFIGURATION *xstate_config;
+     const struct context_parameters *p;
+     BYTE *d, *s;
+ 
+     TRACE("dst %p, context_flags %#lx, src %p.\n", dst, context_flags, src);
+ 
+-    if (context_flags & 0x40 && !RtlGetEnabledExtendedFeatures( ~(ULONG64)0 )) return STATUS_NOT_SUPPORTED;
+-
+-    arch_flag = context_flags & arch_mask;
+-    switch (arch_flag)
+-    {
+-    case CONTEXT_i386:
+-        context_size = sizeof( I386_CONTEXT );
+-        flags_offset = offsetof( I386_CONTEXT, ContextFlags );
+-        break;
+-    case CONTEXT_AMD64:
+-        context_size = sizeof( AMD64_CONTEXT );
+-        flags_offset = offsetof( AMD64_CONTEXT, ContextFlags );
+-        break;
+-    default:
++    if (!(p = context_get_parameters( context_flags, &xstate_config )))
+         return STATUS_INVALID_PARAMETER;
+-    }
++
++    if (context_flags & p->xstate_flag && !xstate_config->EnabledFeatures) return STATUS_NOT_SUPPORTED;
+ 
+     d = (BYTE *)dst;
+     s = (BYTE *)src;
+-    dst_flags = *(DWORD *)(d + flags_offset);
+-    src_flags = *(DWORD *)(s + flags_offset);
++    dst_flags = *(DWORD *)(d + p->flags_offset);
++    src_flags = *(DWORD *)(s + p->flags_offset);
+ 
+-    if ((dst_flags & arch_mask) != arch_flag || (src_flags & arch_mask) != arch_flag)
++    if ((dst_flags & arch_mask) != p->arch_flag || (src_flags & arch_mask) != p->arch_flag)
+         return STATUS_INVALID_PARAMETER;
+ 
+     context_flags &= src_flags;
+-    if (context_flags & ~dst_flags & 0x40) return STATUS_BUFFER_OVERFLOW;
++    if (context_flags & ~dst_flags & p->xstate_flag) return STATUS_BUFFER_OVERFLOW;
+ 
+-    if (context_flags & 0x40)
+-        return RtlCopyExtendedContext( (CONTEXT_EX *)(d + context_size), context_flags,
+-                                       (CONTEXT_EX *)(s + context_size) );
+-
+-    if (!(p = context_get_parameters( context_flags )))
+-        return STATUS_INVALID_PARAMETER;
++    if (context_flags & p->xstate_flag)
++        return RtlCopyExtendedContext( (CONTEXT_EX *)(d + p->context_size), context_flags,
++                                       (CONTEXT_EX *)(s + p->context_size) );
+ 
+     context_copy_ranges( d, context_flags, s, p );
+     return STATUS_SUCCESS;
+@@ -1006,6 +1033,7 @@ NTSTATUS WINAPI RtlCopyContext( CONTEXT *dst, DWORD context_flags, CONTEXT *src
+  */
+ NTSTATUS WINAPI RtlCopyExtendedContext( CONTEXT_EX *dst, ULONG context_flags, CONTEXT_EX *src )
+ {
++    const XSTATE_CONFIGURATION *xstate_config;
+     const struct context_parameters *p;
+     XSAVE_AREA_HEADER *dst_xs, *src_xs;
+     ULONG64 feature_mask;
+@@ -1013,15 +1041,15 @@ NTSTATUS WINAPI RtlCopyExtendedContext( CONTEXT_EX *dst, ULONG context_flags, CO
+ 
+     TRACE( "dst %p, context_flags %#lx, src %p.\n", dst, context_flags, src );
+ 
+-    if (!(p = context_get_parameters( context_flags )))
++    if (!(p = context_get_parameters( context_flags, &xstate_config )))
+         return STATUS_INVALID_PARAMETER;
+ 
+-    if (!(feature_mask = RtlGetEnabledExtendedFeatures( ~(ULONG64)0 )) && context_flags & 0x40)
++    if (!xstate_config->EnabledFeatures && context_flags & p->xstate_flag)
+         return STATUS_NOT_SUPPORTED;
+ 
+     context_copy_ranges( RtlLocateLegacyContext( dst, NULL ), context_flags, RtlLocateLegacyContext( src, NULL ), p );
+ 
+-    if (!(context_flags & 0x40))
++    if (!(context_flags & p->xstate_flag))
+         return STATUS_SUCCESS;
+ 
+     if (dst->XState.Length < sizeof(XSAVE_AREA_HEADER))
+@@ -1031,9 +1059,9 @@ NTSTATUS WINAPI RtlCopyExtendedContext( CONTEXT_EX *dst, ULONG context_flags, CO
+     src_xs = (XSAVE_AREA_HEADER *)((BYTE *)src + src->XState.Offset);
+ 
+     memset(dst_xs, 0, sizeof(XSAVE_AREA_HEADER));
+-    dst_xs->Mask = (src_xs->Mask & ~(ULONG64)3) & feature_mask;
+-    dst_xs->CompactionMask = user_shared_data->XState.CompactionEnabled
+-            ? ((ULONG64)1 << 63) | (src_xs->CompactionMask & feature_mask) : 0;
++    dst_xs->Mask = (src_xs->Mask & ~(ULONG64)3) & xstate_config->EnabledFeatures;
++    dst_xs->CompactionMask = xstate_config->CompactionEnabled
++            ? ((ULONG64)1 << 63) | (src_xs->CompactionMask & xstate_config->EnabledFeatures) : 0;
+     feature_mask = dst_xs->Mask >> 2;
+ 
+     i = 2;
+@@ -1042,13 +1070,13 @@ NTSTATUS WINAPI RtlCopyExtendedContext( CONTEXT_EX *dst, ULONG context_flags, CO
+     {
+         if (feature_mask & 1)
+         {
+-            if (!dst_xs->CompactionMask) off = user_shared_data->XState.Features[i].Offset - sizeof(XSAVE_FORMAT);
+-            size = user_shared_data->XState.Features[i].Size;
++            if (!dst_xs->CompactionMask) off = xstate_config->Features[i].Offset - sizeof(XSAVE_FORMAT);
++            size = xstate_config->Features[i].Size;
+             if (src->XState.Length < off + size || dst->XState.Length < off + size) break;
+             memcpy( (BYTE *)dst_xs + off, (BYTE *)src_xs + off, size );
+         }
+         if (!(feature_mask >>= 1)) break;
+-        if (dst_xs->CompactionMask) off = next_compacted_xstate_offset( off, dst_xs->CompactionMask, i);
++        if (dst_xs->CompactionMask) off = next_compacted_xstate_offset( xstate_config, off, dst_xs->CompactionMask, i);
+         ++i;
+     }
+     return STATUS_SUCCESS;
 diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
 index d0c2145..34c074b 100644
 --- a/dlls/ntdll/loader.c
@@ -2284,8 +2698,82 @@ index d0c2145..34c074b 100644
  #endif
  #ifdef __arm64ec__
          arm64ec_thread_init();
+diff --git a/dlls/ntdll/process.c b/dlls/ntdll/process.c
+index 5c8af82..75a5061 100644
+--- a/dlls/ntdll/process.c
++++ b/dlls/ntdll/process.c
+@@ -173,24 +173,27 @@ NTSTATUS WINAPI RtlWow64GetCpuAreaInfo( WOW64_CPURESERVED *cpu, ULONG reserved,
+     static const struct { ULONG machine, align, size, offset, flag; } data[] =
+     {
+ #define ENTRY(machine,type,flag) { machine, TYPE_ALIGNMENT(type), sizeof(type), offsetof(type,ContextFlags), flag },
+-        ENTRY( IMAGE_FILE_MACHINE_I386, I386_CONTEXT, CONTEXT_i386 )
++        ENTRY( IMAGE_FILE_MACHINE_I386, I386_CONTEXT, CONTEXT_I386_XSTATE )
+         ENTRY( IMAGE_FILE_MACHINE_AMD64, AMD64_CONTEXT, CONTEXT_AMD64 )
+         ENTRY( IMAGE_FILE_MACHINE_ARMNT, ARM_CONTEXT, CONTEXT_ARM )
+         ENTRY( IMAGE_FILE_MACHINE_ARM64, ARM64_NT_CONTEXT, CONTEXT_ARM64 )
+ #undef ENTRY
+     };
+     unsigned int i;
++    ULONG ext_size;
+ 
+     for (i = 0; i < ARRAY_SIZE(data); i++)
+     {
+ #define ALIGN(ptr,align) ((void *)(((ULONG_PTR)(ptr) + (align) - 1) & ~((ULONG_PTR)(align) - 1)))
+         if (data[i].machine != cpu->Machine) continue;
+         info->Context = ALIGN( cpu + 1, data[i].align );
+-        info->ContextEx = ALIGN( (char *)info->Context + data[i].size, sizeof(void *) );
++        if (RtlGetExtendedContextLength( data[i].flag, &ext_size )) ext_size = data[i].size;
++        info->ContextEx = ALIGN( (char *)info->Context + ext_size, sizeof(void *) );
+         info->ContextFlagsLocation = (char *)info->Context + data[i].offset;
+         info->ContextFlag = data[i].flag;
+         info->CpuReserved = cpu;
+         info->Machine = data[i].machine;
++        info->CpuAreaEnd = (void **)info->ContextEx + 1;
+         return STATUS_SUCCESS;
+ #undef ALIGN
+     }
+diff --git a/dlls/ntdll/signal_arm.c b/dlls/ntdll/signal_arm.c
+index 9c81349..3dcbd42 100644
+--- a/dlls/ntdll/signal_arm.c
++++ b/dlls/ntdll/signal_arm.c
+@@ -586,15 +586,6 @@ BOOLEAN WINAPI RtlIsProcessorFeaturePresent( UINT feature )
+ }
+ 
+ 
+-/**********************************************************************
+- *              RtlGetEnabledExtendedFeatures   (NTDLL.@)
+- */
+-ULONG64 WINAPI RtlGetEnabledExtendedFeatures( ULONG64 feature_mask )
+-{
+-    return 0;
+-}
+-
+-
+ /*************************************************************************
+  *		RtlWalkFrameChain (NTDLL.@)
+  */
+diff --git a/dlls/ntdll/signal_arm64.c b/dlls/ntdll/signal_arm64.c
+index 996f1bb..e560718 100644
+--- a/dlls/ntdll/signal_arm64.c
++++ b/dlls/ntdll/signal_arm64.c
+@@ -674,15 +674,6 @@ BOOLEAN WINAPI RtlIsProcessorFeaturePresent( UINT feature )
+ }
+ 
+ 
+-/**********************************************************************
+- *              RtlGetEnabledExtendedFeatures   (NTDLL.@)
+- */
+-ULONG64 WINAPI RtlGetEnabledExtendedFeatures( ULONG64 feature_mask )
+-{
+-    return 0;
+-}
+-
+-
+ /*************************************************************************
+  *		RtlWalkFrameChain (NTDLL.@)
+  */
 diff --git a/dlls/ntdll/signal_arm64ec.c b/dlls/ntdll/signal_arm64ec.c
-index ee2936e..1bda9a5 100644
+index ee2936e..6325851 100644
 --- a/dlls/ntdll/signal_arm64ec.c
 +++ b/dlls/ntdll/signal_arm64ec.c
 @@ -37,6 +37,7 @@
@@ -2416,6 +2904,188 @@ index ee2936e..1bda9a5 100644
      return syscall_NtUnmapViewOfSectionEx( process, addr, flags );
  }
  
+@@ -1355,7 +1388,11 @@ static void * __attribute__((used)) prepare_exception_arm64ec( EXCEPTION_RECORD
+     /* call x64 dispatcher if the thunk or the function pointer was modified */
+     if (pWow64PrepareForException || memcmp( KiUserExceptionDispatcher_thunk, KiUserExceptionDispatcher_orig,
+                                              sizeof(KiUserExceptionDispatcher_orig) ))
++    {
++        TRACE( "code %#x: x64 dispatcher (%s)\n", (int)rec->ExceptionCode,
++               pWow64PrepareForException ? "Wow64PrepareForException" : "hooked" );
+         return KiUserExceptionDispatcher_thunk;
++    }
+     return NULL;
+ }
+ 
+@@ -1447,6 +1484,21 @@ BOOLEAN WINAPI RtlIsEcCode( ULONG_PTR ptr )
+ {
+     const UINT64 *map = (const UINT64 *)NtCurrentTeb()->Peb->EcCodeBitMap;
+     ULONG_PTR page = ptr / page_size;
++
++    /* Barrique: the bitmap covers the user address space only. Unwinding obfuscated
++     * x64 code (Hogwarts Legacy's anti-tamper) yields garbage pcs, and reading past
++     * the bitmap faulted inside the exception dispatcher, recursively, until the
++     * stack overflowed. */
++    if (ptr > 0x7fffffffffff) return FALSE;
++    /* the map isn't readable everywhere in the VM either: code is in committed
++     * memory, look the map up only for that */
++    {
++        MEMORY_BASIC_INFORMATION info;
++
++        if (NtQueryVirtualMemory( NtCurrentProcess(), (void *)ptr, MemoryBasicInformation,
++                                  &info, sizeof(info), NULL ) || info.State != MEM_COMMIT)
++            return FALSE;
++    }
+     return (map[page / 64] >> (page & 63)) & 1;
+ }
+ 
+@@ -1887,16 +1939,6 @@ BOOLEAN WINAPI RtlIsProcessorFeaturePresent( UINT feature )
+ }
+ 
+ 
+-/**********************************************************************
+- *              RtlGetEnabledExtendedFeatures   (NTDLL.@)
+- */
+-ULONG64 WINAPI RtlGetEnabledExtendedFeatures( ULONG64 feature_mask )
+-{
+-    if (!emulated_processor_features[PF_AVX_INSTRUCTIONS_AVAILABLE]) return 0;
+-    return user_shared_data->XState.EnabledFeatures & feature_mask;
+-}
+-
+-
+ /*************************************************************************
+  *		RtlWalkFrameChain (NTDLL.@)
+  */
+diff --git a/dlls/ntdll/signal_i386.c b/dlls/ntdll/signal_i386.c
+index 26c133d..8a9a775 100644
+--- a/dlls/ntdll/signal_i386.c
++++ b/dlls/ntdll/signal_i386.c
+@@ -30,7 +30,6 @@
+ #include "ntstatus.h"
+ #include "windef.h"
+ #include "ntdll_misc.h"
+-#include "ddk/wdm.h"
+ #include "wine/exception.h"
+ #include "wine/debug.h"
+ #include "ntsyscalls.h"
+@@ -449,15 +448,6 @@ BOOLEAN WINAPI RtlIsProcessorFeaturePresent( UINT feature )
+ }
+ 
+ 
+-/**********************************************************************
+- *              RtlGetEnabledExtendedFeatures   (NTDLL.@)
+- */
+-ULONG64 WINAPI RtlGetEnabledExtendedFeatures( ULONG64 feature_mask )
+-{
+-    return user_shared_data->XState.EnabledFeatures & feature_mask;
+-}
+-
+-
+ /*************************************************************************
+  *		RtlWalkFrameChain (NTDLL.@)
+  */
+diff --git a/dlls/ntdll/signal_x86_64.c b/dlls/ntdll/signal_x86_64.c
+index 573727c..6d8d364 100644
+--- a/dlls/ntdll/signal_x86_64.c
++++ b/dlls/ntdll/signal_x86_64.c
+@@ -934,15 +934,6 @@ BOOLEAN WINAPI RtlIsProcessorFeaturePresent( UINT feature )
+ }
+ 
+ 
+-/**********************************************************************
+- *              RtlGetEnabledExtendedFeatures   (NTDLL.@)
+- */
+-ULONG64 WINAPI RtlGetEnabledExtendedFeatures( ULONG64 feature_mask )
+-{
+-    return user_shared_data->XState.EnabledFeatures & feature_mask;
+-}
+-
+-
+ /*************************************************************************
+  *		RtlWalkFrameChain (NTDLL.@)
+  */
+diff --git a/dlls/ntdll/tests/exception.c b/dlls/ntdll/tests/exception.c
+index 44ae0dc..ff296ab 100644
+--- a/dlls/ntdll/tests/exception.c
++++ b/dlls/ntdll/tests/exception.c
+@@ -12182,6 +12182,9 @@ static void test_copy_context(void)
+         ok(*(DWORD *)((BYTE *)dst + flags_offset) == flags, "Got unexpected ContextFlags %#lx, flags %#lx.\n",
+                 *(DWORD *)((BYTE *)dst + flags_offset), flags);
+ 
++        status = pRtlCopyExtendedContext(dst_ex, flags | 0x100, src_ex);
++        ok(status == STATUS_INVALID_PARAMETER, "Got unexpected status %#lx, flags %#lx.\n", status, flags);
++
+         memset(dst_context_buffer, 0xdd, sizeof(dst_context_buffer));
+         status = pRtlInitializeExtendedContext(dst_context_buffer, flags, &dst_ex);
+         ok(!status, "Got unexpected status %#lx, flags %#lx.\n", status, flags);
+@@ -12222,6 +12225,11 @@ static void test_copy_context(void)
+             check_changes_in_range((BYTE *)dst, flags & CONTEXT_AMD64 ? &ranges_amd64[0] : &ranges_x86[0],
+                     0, context_length);
+         }
++
++        *(DWORD *)((BYTE *)dst + flags_offset) = flags & (CONTEXT_AMD64 | CONTEXT_i386);
++        *(DWORD *)((BYTE *)src + flags_offset) = flags;
++        status = pRtlCopyContext(dst, flags | 0x100, src);
++        ok(status == STATUS_INVALID_PARAMETER, "Got unexpected status %#lx, flags %#lx.\n", status, flags);
+     }
+ 
+     for (i = 0; i < ARRAY_SIZE(arch_flags); ++i)
+diff --git a/dlls/ntdll/tests/wow64.c b/dlls/ntdll/tests/wow64.c
+index 1fa05fd..9b97fa6 100644
+--- a/dlls/ntdll/tests/wow64.c
++++ b/dlls/ntdll/tests/wow64.c
+@@ -2088,10 +2088,10 @@ static void test_cpu_area(void)
+         {
+             USHORT machine;
+             NTSTATUS expect;
+-            ULONG_PTR align, size, offset, flag;
++            ULONG_PTR align, size, offset, flag, flag_ext;
+         } tests[] =
+         {
+-            { IMAGE_FILE_MACHINE_I386,  0,  4, 0x2cc, 0x00, 0x00010000 },
++            { IMAGE_FILE_MACHINE_I386,  0,  4, 0x2cc, 0x00, 0x00010000, 0x00010040 },
+             { IMAGE_FILE_MACHINE_AMD64, 0, 16, 0x4d0, 0x30, 0x00100000 },
+             { IMAGE_FILE_MACHINE_ARMNT, 0,  8, 0x1a0, 0x00, 0x00200000 },
+             { IMAGE_FILE_MACHINE_ARM64, 0, 16, 0x390, 0x00, 0x00400000 },
+@@ -2101,7 +2101,7 @@ static void test_cpu_area(void)
+         USHORT buffer[2048];
+         WOW64_CPURESERVED *cpu;
+         WOW64_CPU_AREA_INFO info;
+-        ULONG i, j;
++        ULONG i, j, ext_size;
+         NTSTATUS status;
+ #define ALIGN(ptr,align) ((void *)(((ULONG_PTR)(ptr) + (align) - 1) & ~((align) - 1)))
+ 
+@@ -2112,6 +2112,8 @@ static void test_cpu_area(void)
+                 cpu = (WOW64_CPURESERVED *)(buffer + j);
+                 cpu->Flags = 0;
+                 cpu->Machine = tests[i].machine;
++
++                memset( &info, 0xcc, sizeof(info) );
+                 status = pRtlWow64GetCpuAreaInfo( cpu, 0, &info );
+                 ok( status == tests[i].expect, "%lu:%lu: failed %lx\n", i, j, status );
+                 if (status) continue;
+@@ -2119,14 +2121,19 @@ static void test_cpu_area(void)
+                     broken( (ULONG_PTR)info.Context == (ULONG)(ULONG_PTR)ALIGN( cpu + 1, tests[i].align ) ), /* win10 <= 1709 */
+                     "%lu:%lu: wrong offset %Iu cpu %p context %p\n",
+                     i, j, (ULONG_PTR)((char *)info.Context - (char *)cpu), cpu, info.Context );
+-                ok( info.ContextEx == ALIGN( (char *)info.Context + tests[i].size, sizeof(void*) ),
++                if (RtlGetExtendedContextLength( info.ContextFlag, &ext_size )) ext_size = tests[i].size;
++                ok( info.ContextEx == ALIGN( (char *)info.Context + tests[i].size, sizeof(void*) ) ||
++                    info.ContextEx == ALIGN( (char *)info.Context + ext_size, sizeof(void*) ),
+                     "%lu:%lu: wrong ex offset %lu\n", i, j, (ULONG)((char *)info.ContextEx - (char *)cpu) );
+                 ok( info.ContextFlagsLocation == (char *)info.Context + tests[i].offset,
+                     "%lu:%lu: wrong flags offset %lu\n",
+                     i, j, (ULONG)((char *)info.ContextFlagsLocation - (char *)info.Context) );
+                 ok( info.CpuReserved == cpu, "%lu:%lu: wrong cpu %p / %p\n", i, j, info.CpuReserved, cpu );
+-                ok( info.ContextFlag == tests[i].flag, "%lu:%lu: wrong flag %08lx\n", i, j, info.ContextFlag );
++                ok( info.ContextFlag == tests[i].flag || (tests[i].flag_ext && info.ContextFlag == tests[i].flag_ext),
++                    "%lu:%lu: wrong flag %08lx\n", i, j, info.ContextFlag );
+                 ok( info.Machine == tests[i].machine, "%lu:%lu: wrong machine %x\n", i, j, info.Machine );
++                ok( PtrToUlong(info.CpuAreaEnd) == 0xcccccccc || info.CpuAreaEnd == (void **)info.ContextEx + 1,
++                    "%lu:%lu: wrong area end %p\n", i, j, info.CpuAreaEnd );
+             }
+         }
+ #undef ALIGN
 diff --git a/dlls/ntdll/time.c b/dlls/ntdll/time.c
 index 5a96a1e..46fa665 100644
 --- a/dlls/ntdll/time.c
@@ -6765,7 +7435,7 @@ index c80226f..5baaf68 100644
      if (!supported_machines_count)
          fatal_error( "'%s' is a 64-bit installation, it cannot be used with a 32-bit wineserver.\n",
 diff --git a/dlls/ntdll/unix/signal_arm64.c b/dlls/ntdll/unix/signal_arm64.c
-index 02b6d57..2e88175 100644
+index 02b6d57..689dea3 100644
 --- a/dlls/ntdll/unix/signal_arm64.c
 +++ b/dlls/ntdll/unix/signal_arm64.c
 @@ -29,6 +29,9 @@
@@ -6818,7 +7488,58 @@ index 02b6d57..2e88175 100644
  
      if (needed_flags & CONTEXT_INTEGER)
      {
-@@ -783,6 +798,35 @@ NTSTATUS get_thread_wow64_context( HANDLE handle, void *ctx, ULONG size )
+@@ -604,7 +619,20 @@ NTSTATUS set_thread_wow64_context( HANDLE handle, const void *ctx, ULONG size )
+         {
+             memcpy( &wow_frame->FloatSave, &context->FloatSave, sizeof(context->FloatSave) );
+         }
+-        /* FIXME: CONTEXT_I386_XSTATE */
++        if (flags & CONTEXT_I386_XSTATE)
++        {
++            CONTEXT_EX *xctx = (CONTEXT_EX *)(context + 1);
++            CONTEXT_EX *wow_xctx = (CONTEXT_EX *)(wow_frame + 1);
++            XSTATE *xs = (XSTATE *)((char *)xctx + xctx->XState.Offset);
++            XSTATE *wow_xs = (XSTATE *)((char *)wow_xctx + wow_xctx->XState.Offset);
++
++            if (xs->Mask & XSTATE_MASK_AVX)
++            {
++                wow_xs->Mask = XSTATE_MASK_AVX;
++                wow_xs->YmmContext = xs->YmmContext;
++            }
++            else wow_xs->Mask = 0;
++        }
+         break;
+     }
+ 
+@@ -730,7 +758,27 @@ NTSTATUS get_thread_wow64_context( HANDLE handle, void *ctx, ULONG size )
+             context->Dr6 = wow_frame->Dr6;
+             context->Dr7 = wow_frame->Dr7;
+         }
+-        /* FIXME: CONTEXT_I386_XSTATE */
++        if (needed_flags & CONTEXT_I386_XSTATE)
++        {
++            CONTEXT_EX *xctx = (CONTEXT_EX *)(context + 1);
++            CONTEXT_EX *wow_xctx = (CONTEXT_EX *)(wow_frame + 1);
++            XSTATE *xs = (XSTATE *)((char *)xctx + xctx->XState.Offset);
++            XSTATE *wow_xs = (XSTATE *)((char *)wow_xctx + wow_xctx->XState.Offset);
++
++            if (xctx->XState.Length < sizeof(XSAVE_AREA_HEADER) || xctx->XState.Length > sizeof(XSTATE))
++                return STATUS_INVALID_PARAMETER;
++
++            xs->Mask &= XSTATE_MASK_AVX;
++            xs->CompactionMask = 0;
++            memset( xs->Reserved, 0, sizeof(xs->Reserved) );
++            if (xs->Mask)
++            {
++                if (xctx->XState.Length < sizeof(XSTATE)) return STATUS_BUFFER_OVERFLOW;
++                if (wow_xs->Mask & XSTATE_MASK_AVX) xs->YmmContext = wow_xs->YmmContext;
++                else memset( &xs->YmmContext, 0, sizeof(xs->YmmContext) );
++            }
++            context->ContextFlags |= CONTEXT_I386_XSTATE;
++        }
+         set_context_exception_reporting_flags( &context->ContextFlags, CONTEXT_SERVICE_ACTIVE );
+         break;
+     }
+@@ -783,6 +831,35 @@ NTSTATUS get_thread_wow64_context( HANDLE handle, void *ctx, ULONG size )
  /***********************************************************************
   *           setup_raise_exception
   */
@@ -6854,7 +7575,7 @@ index 02b6d57..2e88175 100644
  static void setup_raise_exception( struct thread_data *data, ucontext_t *sigcontext,
                                     EXCEPTION_RECORD *rec, CONTEXT *context )
  {
-@@ -790,6 +834,15 @@ static void setup_raise_exception( struct thread_data *data, ucontext_t *sigcont
+@@ -790,6 +867,15 @@ static void setup_raise_exception( struct thread_data *data, ucontext_t *sigcont
      struct exc_stack_layout *stack;
      void *stack_ptr = (void *)(SP_sig(sigcontext) & ~15);
  
@@ -6870,7 +7591,7 @@ index 02b6d57..2e88175 100644
      if (!chpe || !chpe->InSimulation)
      {
          NTSTATUS status = send_debug_event( data, rec, context, TRUE );
-@@ -1037,6 +1090,7 @@ __ASM_GLOBAL_FUNC( user_mode_abort_thread,
+@@ -1037,6 +1123,7 @@ __ASM_GLOBAL_FUNC( user_mode_abort_thread,
                     "bl " __ASM_NAME("abort_thread") )
  
  
@@ -6878,7 +7599,7 @@ index 02b6d57..2e88175 100644
  /***********************************************************************
   *           KeUserModeCallback
   */
-@@ -1071,6 +1125,7 @@ NTSTATUS WINAPI NtCallbackReturn( void *ret_ptr, ULONG ret_len, NTSTATUS status
+@@ -1071,6 +1158,7 @@ NTSTATUS WINAPI NtCallbackReturn( void *ret_ptr, ULONG ret_len, NTSTATUS status
      if (!frame->prev_frame) return STATUS_NO_CALLBACK_ACTIVE;
      user_mode_callback_return( ret_ptr, ret_len, status, data->teb );
  }
@@ -6886,7 +7607,7 @@ index 02b6d57..2e88175 100644
  
  
  /***********************************************************************
-@@ -1078,11 +1133,92 @@ NTSTATUS WINAPI NtCallbackReturn( void *ret_ptr, ULONG ret_len, NTSTATUS status
+@@ -1078,11 +1166,92 @@ NTSTATUS WINAPI NtCallbackReturn( void *ret_ptr, ULONG ret_len, NTSTATUS status
   *
   * Handle a page fault happening during a system call.
   */
@@ -6979,7 +7700,7 @@ index 02b6d57..2e88175 100644
      if (!is_inside_syscall( data, SP_sig(context) )) return FALSE;
  
      TRACE( "code=%x flags=%x addr=%p pc=%p\n",
-@@ -1150,6 +1286,21 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+@@ -1150,6 +1319,21 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
      EXCEPTION_RECORD rec = { .ExceptionAddress = (void *)PC_sig(sigcontext) };
      DWORD64 esr = get_fault_esr( sigcontext );
  
@@ -7001,7 +7722,7 @@ index 02b6d57..2e88175 100644
      switch (ESR_ELx_EC(esr))
      {
      case ESR_ELx_EC_IABT_LOW:
-@@ -1371,6 +1522,17 @@ static void int_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+@@ -1371,6 +1555,17 @@ static void int_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
  static void abrt_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
  {
      ucontext_t *sigcontext = _sigcontext;
@@ -7019,7 +7740,7 @@ index 02b6d57..2e88175 100644
      struct thread_data *data = get_thread_data();
      CONTEXT context;
      EXCEPTION_RECORD rec = { .ExceptionCode = EXCEPTION_WINE_ASSERTION,
-@@ -1392,6 +1554,11 @@ static void quit_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+@@ -1392,6 +1587,11 @@ static void quit_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
      ucontext_t *sigcontext = _sigcontext;
      struct thread_data *data = get_thread_data();
  
@@ -7031,7 +7752,7 @@ index 02b6d57..2e88175 100644
      if (is_inside_syscall( data, SP_sig(sigcontext) )) abort_thread(0);
      user_mode_abort_thread( 0, get_syscall_frame( data ));
  }
-@@ -1427,6 +1594,22 @@ static void save_syscall_entry_frame( ucontext_t *sigcontext )
+@@ -1427,6 +1627,22 @@ static void save_syscall_entry_frame( ucontext_t *sigcontext )
   *
   * Handler for SIGUSR1, used to signal a thread that it got suspended.
   */
@@ -7054,7 +7775,7 @@ index 02b6d57..2e88175 100644
  static void usr1_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
  {
      ucontext_t *sigcontext = _sigcontext;
-@@ -1440,6 +1623,35 @@ static void usr1_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+@@ -1440,6 +1656,35 @@ static void usr1_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
      extern const ULONG_PTR __wine_unix_call_dispatcher_user_stack;
      extern const ULONG_PTR call_user_mode_callback_user_stack_ptr;
  
@@ -7090,7 +7811,7 @@ index 02b6d57..2e88175 100644
      /* if we're in a syscall dispatcher, but not yet on the syscall stack, construct
       * the frame now from the signal context. */
      if ((ULONG_PTR)__wine_syscall_dispatcher <= PC_sig(sigcontext) &&
-@@ -1509,6 +1721,9 @@ static void usr2_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+@@ -1509,6 +1754,9 @@ static void usr2_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
      struct syscall_frame *frame = get_syscall_frame( data );
      DWORD i;
  
@@ -7100,7 +7821,7 @@ index 02b6d57..2e88175 100644
      if (!is_inside_syscall( data, SP_sig(sigcontext) )) return;
      if (!frame) return;
  
-@@ -1601,6 +1816,10 @@ void signal_init_process( TEB *teb )
+@@ -1601,6 +1849,10 @@ void signal_init_process( TEB *teb )
      if (sigaction( SIGUSR1, &sig_act, NULL ) == -1) goto error;
      sig_act.sa_sigaction = usr2_handler;
      if (sigaction( SIGUSR2, &sig_act, NULL ) == -1) goto error;
@@ -7111,7 +7832,16 @@ index 02b6d57..2e88175 100644
      sig_act.sa_sigaction = trap_handler;
      if (sigaction( SIGTRAP, &sig_act, NULL ) == -1) goto error;
      sig_act.sa_sigaction = segv_handler;
-@@ -1691,6 +1910,7 @@ void init_syscall_frame( LPTHREAD_START_ROUTINE entry, void *arg, TEB *teb )
+@@ -1644,7 +1896,7 @@ void init_syscall_frame( LPTHREAD_START_ROUTINE entry, void *arg, TEB *teb )
+     if ((i386_context = get_cpu_area( data, IMAGE_FILE_MACHINE_I386 )))
+     {
+         XMM_SAVE_AREA32 *fpu = (XMM_SAVE_AREA32 *)i386_context->ExtendedRegisters;
+-        i386_context->ContextFlags = CONTEXT_I386_ALL;
++        i386_context->ContextFlags = CONTEXT_I386_ALL | CONTEXT_I386_XSTATE;
+         i386_context->Eax = (ULONG_PTR)entry;
+         i386_context->Ebx = (arg == peb ? (ULONG_PTR)wow_peb : (ULONG_PTR)arg);
+         i386_context->Esp = get_wow_teb( teb )->Tib.StackBase - 16;
+@@ -1691,6 +1943,7 @@ void init_syscall_frame( LPTHREAD_START_ROUTINE entry, void *arg, TEB *teb )
  }
  
  
@@ -7119,7 +7849,7 @@ index 02b6d57..2e88175 100644
  /***********************************************************************
   *           signal_start_thread
   */
-@@ -1728,6 +1948,7 @@ __ASM_GLOBAL_FUNC( signal_start_thread,
+@@ -1728,6 +1981,7 @@ __ASM_GLOBAL_FUNC( signal_start_thread,
                     "mov sp, x4\n\t"
                     "bl " __ASM_NAME("init_syscall_frame") "\n\t"
                     "b " __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_return") )
@@ -7127,7 +7857,7 @@ index 02b6d57..2e88175 100644
  
  
  /***********************************************************************
-@@ -1966,4 +2187,508 @@ __ASM_GLOBAL_POINTER( __ASM_NAME("__wine_unix_call_dispatcher_user_stack"),
+@@ -1966,4 +2220,508 @@ __ASM_GLOBAL_POINTER( __ASM_NAME("__wine_unix_call_dispatcher_user_stack"),
  __ASM_GLOBAL_POINTER( __ASM_NAME("call_user_mode_callback_user_stack_ptr"),
                        __ASM_LOCAL_LABEL("call_user_mode_callback_user_stack") )
  
@@ -7636,6 +8366,35 @@ index 02b6d57..2e88175 100644
 +#endif  /* WINE_HVF */
 +
  #endif  /* __aarch64__ */
+diff --git a/dlls/ntdll/unix/signal_i386.c b/dlls/ntdll/unix/signal_i386.c
+index 0b54c05..772f0fd 100644
+--- a/dlls/ntdll/unix/signal_i386.c
++++ b/dlls/ntdll/unix/signal_i386.c
+@@ -2447,7 +2447,11 @@ void init_syscall_frame( LPTHREAD_START_ROUTINE entry, void *arg, TEB *teb )
+     context.FloatSave.ControlWord = 0x27f;
+     ((XSAVE_FORMAT *)context.ExtendedRegisters)->ControlWord = 0x27f;
+     ((XSAVE_FORMAT *)context.ExtendedRegisters)->MxCsr = 0x1f80;
+-    if ((ctx = get_cpu_area( data, IMAGE_FILE_MACHINE_I386 ))) *ctx = context;
++    if ((ctx = get_cpu_area( data, IMAGE_FILE_MACHINE_I386 )))
++    {
++        *ctx = context;
++        if (user_shared_data->XState.EnabledFeatures) ctx->ContextFlags |= CONTEXT_XSTATE;
++    }
+ 
+     if (data->suspend)
+     {
+diff --git a/dlls/ntdll/unix/signal_x86_64.c b/dlls/ntdll/unix/signal_x86_64.c
+index 7bff70b..9195058 100644
+--- a/dlls/ntdll/unix/signal_x86_64.c
++++ b/dlls/ntdll/unix/signal_x86_64.c
+@@ -2896,6 +2896,7 @@ void init_syscall_frame( LPTHREAD_START_ROUTINE entry, void *arg, TEB *teb )
+     if ((wow_context = get_cpu_area( data, IMAGE_FILE_MACHINE_I386 )))
+     {
+         wow_context->ContextFlags = CONTEXT_I386_ALL;
++        if (user_shared_data->XState.EnabledFeatures) wow_context->ContextFlags |= CONTEXT_I386_XSTATE;
+         wow_context->Eax = (ULONG_PTR)entry;
+         wow_context->Ebx = (arg == peb ? (ULONG_PTR)wow_peb : (ULONG_PTR)arg);
+         wow_context->Esp = get_wow_teb( teb )->Tib.StackBase - 16;
 diff --git a/dlls/ntdll/unix/socket.c b/dlls/ntdll/unix/socket.c
 index 9674d0f..41da4ef 100644
 --- a/dlls/ntdll/unix/socket.c
@@ -7668,10 +8427,18 @@ index 9674d0f..41da4ef 100644
          wait_handle = wine_server_ptr_handle( reply->wait );
          options     = reply->options;
 diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
-index a6e4485..a792630 100644
+index a6e4485..fc5d81a 100644
 --- a/dlls/ntdll/unix/sync.c
 +++ b/dlls/ntdll/unix/sync.c
-@@ -71,6 +71,7 @@
+@@ -56,6 +56,7 @@
+ #include <time.h>
+ #ifdef __APPLE__
+ # include <mach/mach_time.h>
++# include <mach/mach_traps.h>
+ #endif
+ #ifdef HAVE_KQUEUE
+ # include <sys/event.h>
+@@ -71,6 +72,7 @@
  #include "wine/server.h"
  #include "wine/debug.h"
  #include "unix_private.h"
@@ -7679,7 +8446,7 @@ index a6e4485..a792630 100644
  
  WINE_DEFAULT_DEBUG_CHANNEL(sync);
  
-@@ -449,6 +450,61 @@ static NTSTATUS linux_wait_objs( int device, DWORD count, const int *objs, WAIT_
+@@ -449,6 +451,61 @@ static NTSTATUS linux_wait_objs( int device, DWORD count, const int *objs, WAIT_
      return errno_to_status( errno );
  }
  
@@ -7741,7 +8508,7 @@ index a6e4485..a792630 100644
  #else /* NTSYNC_IOC_EVENT_READ */
  
  static NTSTATUS linux_release_semaphore_obj( int obj, ULONG count, ULONG *prev_count )
-@@ -634,7 +690,11 @@ static void release_inproc_sync( struct inproc_sync *sync )
+@@ -634,7 +691,11 @@ static void release_inproc_sync( struct inproc_sync *sync )
      LONG ref = InterlockedDecrement( &sync->refcount );
  
      assert( ref >= 0 );
@@ -7754,7 +8521,7 @@ index a6e4485..a792630 100644
  }
  
  static struct inproc_sync *get_cached_inproc_sync( HANDLE handle )
-@@ -675,8 +735,12 @@ static NTSTATUS get_server_inproc_sync( HANDLE handle, struct inproc_sync *sync
+@@ -675,8 +736,12 @@ static NTSTATUS get_server_inproc_sync( HANDLE handle, struct inproc_sync *sync
          {
              obj_handle_t fd_handle;
              sync->refcount = 1;
@@ -7769,7 +8536,7 @@ index a6e4485..a792630 100644
              sync->access = reply->access;
              sync->type = reply->type;
              sync->closed = 0;
-@@ -884,8 +948,12 @@ static int get_inproc_alert_fd(void)
+@@ -884,8 +949,12 @@ static int get_inproc_alert_fd(void)
          {
              if (!server_call_unlocked( req ))
              {
@@ -7784,6 +8551,69 @@ index a6e4485..a792630 100644
              }
          }
          SERVER_END_REQ;
+@@ -2397,7 +2466,9 @@ NTSTATUS WINAPI NtSignalAndWaitForSingleObject( HANDLE signal, HANDLE wait,
+  */
+ NTSTATUS WINAPI NtYieldExecution(void)
+ {
+-#ifdef HAVE_SCHED_YIELD
++#if defined(__APPLE__)
++    return swtch() ? STATUS_SUCCESS : STATUS_NO_YIELD_PERFORMED;
++#elif defined(HAVE_SCHED_YIELD)
+ #ifdef RUSAGE_THREAD
+     struct rusage u1, u2;
+     int ret;
+@@ -2437,31 +2508,34 @@ NTSTATUS WINAPI NtDelayExecution( BOOLEAN alertable, const LARGE_INTEGER *timeou
+     {
+         for (;;) select( 0, NULL, NULL, NULL, NULL );
+     }
++    else if (!timeout->QuadPart)
++    {
++        return NtYieldExecution();
++    }
++    else if (timeout->QuadPart < 0)
++    {
++        struct timespec ts, rem;
++        timeout_t diff = -timeout->QuadPart;
++
++        ts.tv_sec  = diff / TICKSPERSEC;
++        ts.tv_nsec = (diff % TICKSPERSEC) * 100;
++        while (nanosleep( &ts, &rem ) == -1 && errno == EINTR)
++            ts = rem;
++    }
+     else
+     {
+         LARGE_INTEGER now;
+-        timeout_t when, diff;
+-
+-        if ((when = timeout->QuadPart) < 0)
+-        {
+-            NtQuerySystemTime( &now );
+-            when = now.QuadPart - when;
+-        }
+-
+-        /* Note that we yield after establishing the desired timeout, but
+-           we only care about the result of the yield for zero timeouts */
+-        status = NtYieldExecution();
+-        if (!when) return status;
++        timeout_t when = timeout->QuadPart, diff;
+ 
+         for (;;)
+         {
+-            struct timeval tv;
++            struct timespec ts;
+             NtQuerySystemTime( &now );
+-            diff = (when - now.QuadPart + 9) / 10;
++            diff = when - now.QuadPart;
+             if (diff <= 0) break;
+-            tv.tv_sec  = diff / 1000000;
+-            tv.tv_usec = diff % 1000000;
+-            if (select( 0, NULL, NULL, NULL, &tv ) != -1) break;
++            ts.tv_sec  = diff / TICKSPERSEC;
++            ts.tv_nsec = (diff % TICKSPERSEC) * 100;
++            if (nanosleep( &ts, NULL ) != -1 || errno != EINTR) break;
+         }
+     }
+     return STATUS_SUCCESS;
 diff --git a/dlls/ntdll/unix/syscall.c b/dlls/ntdll/unix/syscall.c
 index dea2cbb..978ec95 100644
 --- a/dlls/ntdll/unix/syscall.c
@@ -7889,10 +8719,52 @@ index 83084b8..ec1677d 100644
  
  static DWORD get_core_id_regs_arm64( struct smbios_wine_id_reg_value_arm64 *regs,
 diff --git a/dlls/ntdll/unix/thread.c b/dlls/ntdll/unix/thread.c
-index 11171cc..e7fbffb 100644
+index 11171cc..b16e90e 100644
 --- a/dlls/ntdll/unix/thread.c
 +++ b/dlls/ntdll/unix/thread.c
-@@ -1520,6 +1520,15 @@ NTSTATUS WINAPI PsCreateSystemThread( HANDLE *handle, ACCESS_MASK access, OBJECT
+@@ -1156,7 +1156,10 @@ static SIZE_T get_machine_context_size( USHORT machine )
+ {
+     switch (machine)
+     {
+-    case IMAGE_FILE_MACHINE_I386:  return sizeof(I386_CONTEXT);
++    case IMAGE_FILE_MACHINE_I386:
++        if (!user_shared_data->XState.EnabledFeatures) return sizeof(I386_CONTEXT);
++        return sizeof(I386_CONTEXT) + 32 /* sizeof(CONTEXT_EX) */ + 63 +
++            user_shared_data->XState.Size - sizeof(XSAVE_FORMAT);
+     case IMAGE_FILE_MACHINE_ARMNT: return sizeof(ARM_CONTEXT);
+     case IMAGE_FILE_MACHINE_AMD64: return sizeof(AMD64_CONTEXT);
+     case IMAGE_FILE_MACHINE_ARM64: return sizeof(ARM64_NT_CONTEXT);
+@@ -1226,12 +1229,28 @@ NTSTATUS init_thread_stack( TEB *teb, ULONG_PTR limit, SIZE_T reserve_size, SIZE
+         wow_teb->Tib.StackBase = PtrToUlong( stack.StackBase );
+         wow_teb->Tib.StackLimit = PtrToUlong( stack.StackLimit );
+         wow_teb->DeallocationStack = PtrToUlong( stack.DeallocationStack );
+-        return STATUS_SUCCESS;
+ #else
+         wow_teb->Tib.StackBase = wow_teb->TlsSlots[WOW64_TLS_CPURESERVED] = PtrToUlong( cpu );
+         wow_teb->Tib.StackLimit = PtrToUlong( stack.StackLimit );
+         wow_teb->DeallocationStack = PtrToUlong( stack.DeallocationStack );
+ #endif
++
++        if (main_image_info.Machine == IMAGE_FILE_MACHINE_I386 && user_shared_data->XState.EnabledFeatures)
++        {
++            I386_CONTEXT *ctx = (I386_CONTEXT *)(cpu + 1);
++            CONTEXT_EX *xctx = (CONTEXT_EX *)(ctx + 1);
++            XSAVE_AREA_HEADER *xs = (XSAVE_AREA_HEADER *)(((ULONG_PTR)xctx + 32 + 63) & ~(ULONG_PTR)63);
++
++            xctx->Legacy.Length = sizeof(I386_CONTEXT);
++            xctx->Legacy.Offset = -(LONG)sizeof(I386_CONTEXT);
++            xctx->XState.Length = user_shared_data->XState.Size - sizeof(XSAVE_FORMAT);
++            xctx->XState.Offset = (char *)xs - (char *)xctx;
++            xctx->All.Offset = xctx->Legacy.Offset;
++            xctx->All.Length = sizeof(I386_CONTEXT) + xctx->XState.Offset + xctx->XState.Length;
++        }
++#ifdef _WIN64
++        return STATUS_SUCCESS;
++#endif
+     }
+ 
+ #ifdef __aarch64__
+@@ -1520,6 +1539,15 @@ NTSTATUS WINAPI PsCreateSystemThread( HANDLE *handle, ACCESS_MASK access, OBJECT
   */
  void abort_thread( int status )
  {
@@ -7908,7 +8780,7 @@ index 11171cc..e7fbffb 100644
      pthread_sigmask( SIG_BLOCK, &server_block_set, NULL );
      if (InterlockedDecrement( &nb_threads ) <= 0) abort_process( status );
      pthread_exit_wrapper( status );
-@@ -1543,6 +1552,9 @@ static DECLSPEC_NORETURN void exit_thread( int status )
+@@ -1543,6 +1571,9 @@ static DECLSPEC_NORETURN void exit_thread( int status )
      static void *prev_data;
      struct thread_data *data;
  
@@ -7918,7 +8790,7 @@ index 11171cc..e7fbffb 100644
      pthread_sigmask( SIG_BLOCK, &server_block_set, NULL );
  
      if (InterlockedDecrement( &nb_threads ) <= 0) exit_process( status );
-@@ -1564,6 +1576,10 @@ static DECLSPEC_NORETURN void exit_thread( int status )
+@@ -1564,6 +1595,10 @@ static DECLSPEC_NORETURN void exit_thread( int status )
   */
  void exit_process( int status )
  {
@@ -7929,7 +8801,7 @@ index 11171cc..e7fbffb 100644
      pthread_sigmask( SIG_BLOCK, &server_block_set, NULL );
      process_exit_wrapper( get_unix_exit_code( status ));
  }
-@@ -1689,11 +1705,27 @@ NTSTATUS send_debug_event( struct thread_data *data, EXCEPTION_RECORD *rec,
+@@ -1689,11 +1724,27 @@ NTSTATUS send_debug_event( struct thread_data *data, EXCEPTION_RECORD *rec,
  NTSTATUS WINAPI NtRaiseException( EXCEPTION_RECORD *rec, CONTEXT *context, BOOL first_chance )
  {
      struct thread_data *data = get_thread_data();
@@ -8875,6 +9747,35 @@ index 84f2a39..66f8514 100644
  #if defined(__x86_64__) || defined(__i386__)
      /* no-op */
  #elif defined(HAVE___CLEAR_CACHE)
+diff --git a/dlls/ntdll/unwind.c b/dlls/ntdll/unwind.c
+index 7fd4bab..c55cdb3 100644
+--- a/dlls/ntdll/unwind.c
++++ b/dlls/ntdll/unwind.c
+@@ -2073,12 +2073,24 @@ NTSTATUS WINAPI RtlVirtualUnwind2( ULONG type, ULONG_PTR base, ULONG_PTR pc,
+         ARM64_NT_CONTEXT arm_context;
+         NTSTATUS status;
+ 
++        ULONG_PTR old_sp;
++
+         if ((status = context_x64_to_arm( &arm_context, (ARM64EC_NT_CONTEXT *)context ))) return status;
++        old_sp = arm_context.Sp;
+         status = RtlVirtualUnwind2_arm64( type, base, pc, (ARM64_RUNTIME_FUNCTION *)function,
+                                           &arm_context, NULL, data, frame_ret, NULL,
+                                           limit_low, limit_high, handler_ret, flags );
+         context_arm_to_x64( (ARM64EC_NT_CONTEXT *)context, &arm_context, context->ContextFlags );
+         context->ContextFlags = flags | (arm_context.ContextFlags & CONTEXT_UNWOUND_TO_CALL);
++        /* Barrique: a frame that unwinds to its own call site with the same stack
++         * pointer makes no progress, and a stack walker would loop on it forever
++         * (Hogwarts Legacy's anti-tamper scans the stack and reaches an exit thunk's
++         * epilog with a stale lr). End the walk there, as at the end of the stack. */
++        if (!status && arm_context.Sp == old_sp && (arm_context.Pc == pc || arm_context.Pc == pc + 4))
++        {
++            WARN( "no progress unwinding pc %I64x sp %I64x, ending the walk\n", (ULONG64)pc, (ULONG64)old_sp );
++            context->Rip = 0;
++        }
+         return status;
+     }
+ #endif
 diff --git a/dlls/ole32/ole2.c b/dlls/ole32/ole2.c
 index c18a46a..b5aa4ec 100644
 --- a/dlls/ole32/ole2.c
@@ -11116,7 +12017,7 @@ index 3265d74..e8d3357 100644
      if (!vulkan_handle) ERR( "Failed to load %s\n", SONAME_LIBVULKAN );
  #else
 diff --git a/dlls/win32u/window.c b/dlls/win32u/window.c
-index 4f0610c..ae6e849 100644
+index 4f0610c..627f422 100644
 --- a/dlls/win32u/window.c
 +++ b/dlls/win32u/window.c
 @@ -342,8 +342,21 @@ static RECT get_client_surface_rects( HWND toplevel, HWND hwnd, RECT *monitor_re
@@ -11143,7 +12044,23 @@ index 4f0610c..ae6e849 100644
  
      get_win_monitor_dpi( hwnd, &raw_dpi );
      *monitor_rect = map_dpi_rect( rect, dpi, raw_dpi );
-@@ -2249,7 +2262,9 @@ static struct window_surface *get_window_surface( HWND hwnd, UINT swp_flags, BOO
+@@ -2178,9 +2191,12 @@ static BOOL get_surface_rect( const RECT *visible_rect, RECT *surface_rect )
+ 
+     *surface_rect = *visible_rect;
+ 
+-    /* crop surfaces which are larger than the virtual screen rect, some applications create huge windows */
+-    if ((surface_rect->right - surface_rect->left > virtual_rect.right - virtual_rect.left ||
+-         surface_rect->bottom - surface_rect->top > virtual_rect.bottom - virtual_rect.top) &&
++    /* crop surfaces which are larger than the virtual screen rect, some applications create huge windows.
++     * Barrique: only past twice its size. When a game switches the Mac display to a lower mode, the
++     * shared virtual screen shrinks to points while other processes (a launcher) keep their Retina
++     * pixel windows; cropping those left most of their content stale. */
++    if ((surface_rect->right - surface_rect->left > 2 * (virtual_rect.right - virtual_rect.left) ||
++         surface_rect->bottom - surface_rect->top > 2 * (virtual_rect.bottom - virtual_rect.top)) &&
+         !intersect_rect( surface_rect, surface_rect, &virtual_rect ))
+         return FALSE;
+     OffsetRect( surface_rect, -visible_rect->left, -visible_rect->top );
+@@ -2249,7 +2265,9 @@ static struct window_surface *get_window_surface( HWND hwnd, UINT swp_flags, BOO
      else monitor_rects = map_window_rects_virt_to_raw( *rects, get_thread_dpi() );
  
      if (!user_driver->pWindowPosChanging( hwnd, swp_flags, shaped, &monitor_rects )) needs_surface = FALSE;
@@ -11204,6 +12121,53 @@ index 75c5daf..9d707e4 100644
              && gl_info->supported[ARB_SAMPLER_OBJECTS])
      {
          if (shader_model >= 5
+diff --git a/dlls/wined3d/context_vk.c b/dlls/wined3d/context_vk.c
+index 8ade870..0db7ab9 100644
+--- a/dlls/wined3d/context_vk.c
++++ b/dlls/wined3d/context_vk.c
+@@ -3735,6 +3735,42 @@ fail:
+     return NULL;
+ }
+ 
++static bool wined3d_graphics_pipeline_vk_uses_module(const struct wined3d_graphics_pipeline_vk *pipeline_vk,
++        VkShaderModule vk_module)
++{
++    unsigned int i;
++
++    for (i = 0; i < pipeline_vk->key.pipeline_desc.stageCount; ++i)
++    {
++        if (pipeline_vk->key.stages[i].module == vk_module)
++            return true;
++    }
++
++    return false;
++}
++
++void wined3d_context_vk_remove_graphics_pipelines(struct wined3d_context_vk *context_vk, VkShaderModule vk_module)
++{
++    struct wined3d_graphics_pipeline_vk *pipeline_vk;
++    struct wine_rb_entry *entry, *next;
++
++    for (entry = rb_head(context_vk->graphics_pipelines.root); entry; entry = next)
++    {
++        next = rb_next(entry);
++        pipeline_vk = WINE_RB_ENTRY_VALUE(entry, struct wined3d_graphics_pipeline_vk, entry);
++
++        if (!wined3d_graphics_pipeline_vk_uses_module(pipeline_vk, vk_module))
++            continue;
++
++        if (context_vk->graphics.vk_pipeline == pipeline_vk->vk_pipeline)
++            context_vk->graphics.vk_pipeline = VK_NULL_HANDLE;
++        wine_rb_remove(&context_vk->graphics_pipelines, entry);
++        wined3d_context_vk_destroy_vk_pipeline(context_vk, pipeline_vk->vk_pipeline,
++                context_vk->current_command_buffer.id);
++        free(pipeline_vk);
++    }
++}
++
+ static VkPipeline wined3d_context_vk_get_graphics_pipeline(struct wined3d_context_vk *context_vk)
+ {
+     struct wined3d_device_vk *device_vk = wined3d_device_vk(context_vk->c.device);
 diff --git a/dlls/wined3d/cs.c b/dlls/wined3d/cs.c
 index 7374560..1bfd409 100644
 --- a/dlls/wined3d/cs.c
@@ -11237,6 +12201,49 @@ index 7374560..1bfd409 100644
          wined3d_pause(&spin_count);
      TRACE_(d3d_perf)("Queue is now empty.\n");
  }
+diff --git a/dlls/wined3d/device.c b/dlls/wined3d/device.c
+index dac0dfd..e3b5de7 100644
+--- a/dlls/wined3d/device.c
++++ b/dlls/wined3d/device.c
+@@ -5328,37 +5328,18 @@ HRESULT CDECL wined3d_device_reset(struct wined3d_device *device,
+         }
+     }
+ 
+-    wine_rb_destroy(&device->samplers, device_free_sampler, NULL);
+-    wine_rb_destroy(&device->rasterizer_states, device_free_rasterizer_state, NULL);
+-    wine_rb_destroy(&device->blend_states, device_free_blend_state, NULL);
+-    wine_rb_destroy(&device->depth_stencil_states, device_free_depth_stencil_state, NULL);
+-
+     if (reset_state)
+     {
+         TRACE("Resetting state.\n");
+         if (device->inScene)
+             wined3d_device_end_scene(device);
+-        wined3d_device_context_emit_reset_state(&device->cs->c, false);
++        wined3d_device_context_emit_reset_state(&device->cs->c, true);
+         state_cleanup(state);
+-
+-        LIST_FOR_EACH_ENTRY_SAFE(resource, cursor, &device->resources, struct wined3d_resource, resource_list_entry)
+-        {
+-            TRACE("Unloading resource %p.\n", resource);
+-            wined3d_cs_emit_unload_resource(device->cs, resource);
+-
+-            if (resource->usage & WINED3DUSAGE_MANAGED)
+-                mark_managed_resource_dirty(resource);
+-        }
+-
+-        device->adapter->adapter_ops->adapter_uninit_3d(device);
+-
+         wined3d_state_reset(state, &device->adapter->d3d_info);
+ 
+         device_init_swapchain_state(device, swapchain);
+         if (wined3d_settings.logo)
+             device_load_logo(device, wined3d_settings.logo);
+-
+-        hr = device->adapter->adapter_ops->adapter_init_3d(device);
+     }
+     else
+     {
 diff --git a/dlls/wined3d/glsl_shader.c b/dlls/wined3d/glsl_shader.c
 index bcfed6b..d282cc9 100644
 --- a/dlls/wined3d/glsl_shader.c
@@ -11357,6 +12364,151 @@ index bcfed6b..d282cc9 100644
  
      if (shader_model_4
              && gl_info->supported[ARB_COMPUTE_SHADER]
+diff --git a/dlls/wined3d/shader_spirv.c b/dlls/wined3d/shader_spirv.c
+index 08c6952..490e1b2 100644
+--- a/dlls/wined3d/shader_spirv.c
++++ b/dlls/wined3d/shader_spirv.c
+@@ -1058,6 +1058,8 @@ static void shader_spirv_invalidate_graphics_program_variant(struct wined3d_cont
+ {
+     enum wined3d_shader_type shader_type;
+ 
++    wined3d_context_vk_remove_graphics_pipelines(context_vk, variant->vk_module);
++
+     for (shader_type = 0; shader_type < WINED3D_SHADER_TYPE_GRAPHICS_COUNT; ++shader_type)
+     {
+         if (context_vk->graphics.vk_modules[shader_type] != variant->vk_module)
+diff --git a/dlls/wined3d/view.c b/dlls/wined3d/view.c
+index 5da28fe..acf9489 100644
+--- a/dlls/wined3d/view.c
++++ b/dlls/wined3d/view.c
+@@ -273,7 +273,9 @@ static void create_texture_view(struct wined3d_gl_view *view, GLenum view_target
+     context_release(context);
+ }
+ 
+-static void create_buffer_texture(struct wined3d_gl_view *view, struct wined3d_context_gl *context_gl,
++/* Returns false if the view can't be created, in which case the caller must
++ * not add it to buffer->buffer_object->users. */
++static bool create_buffer_texture(struct wined3d_gl_view *view, struct wined3d_context_gl *context_gl,
+         struct wined3d_buffer *buffer, const struct wined3d_format_gl *view_format_gl,
+         unsigned int offset, unsigned int size)
+ {
+@@ -283,7 +285,7 @@ static void create_buffer_texture(struct wined3d_gl_view *view, struct wined3d_c
+     if (!gl_info->supported[ARB_TEXTURE_BUFFER_OBJECT])
+     {
+         FIXME("OpenGL implementation does not support buffer textures.\n");
+-        return;
++        return false;
+     }
+ 
+     wined3d_buffer_load_location(buffer, &context_gl->c, WINED3D_LOCATION_BUFFER);
+@@ -294,7 +296,7 @@ static void create_buffer_texture(struct wined3d_gl_view *view, struct wined3d_c
+     {
+         FIXME("Buffer offset %u is not %u byte aligned.\n",
+                 offset, gl_info->limits.texture_buffer_offset_alignment);
+-        return;
++        return true;
+     }
+ 
+     view->target = GL_TEXTURE_BUFFER;
+@@ -318,6 +320,7 @@ static void create_buffer_texture(struct wined3d_gl_view *view, struct wined3d_c
+ 
+     context_invalidate_compute_state(&context_gl->c, STATE_COMPUTE_SHADER_RESOURCE_BINDING);
+     context_invalidate_state(&context_gl->c, STATE_GRAPHICS_SHADER_RESOURCE_BINDING);
++    return true;
+ }
+ 
+ static void get_buffer_view_range(const struct wined3d_buffer *buffer,
+@@ -336,14 +339,15 @@ static void get_buffer_view_range(const struct wined3d_buffer *buffer,
+     }
+ }
+ 
+-static void create_buffer_view(struct wined3d_gl_view *view, struct wined3d_context *context,
++static bool create_buffer_view(struct wined3d_gl_view *view, struct wined3d_context *context,
+         const struct wined3d_view_desc *desc, struct wined3d_buffer *buffer,
+         const struct wined3d_format *view_format)
+ {
+     unsigned int offset, size;
+ 
+     get_buffer_view_range(buffer, desc, view_format, &offset, &size);
+-    create_buffer_texture(view, wined3d_context_gl(context), buffer, wined3d_format_gl(view_format), offset, size);
++    return create_buffer_texture(view, wined3d_context_gl(context), buffer,
++            wined3d_format_gl(view_format), offset, size);
+ }
+ 
+ static void wined3d_view_invalidate_location(struct wined3d_resource *resource,
+@@ -1063,12 +1067,14 @@ void wined3d_shader_resource_view_gl_update(struct wined3d_shader_resource_view_
+         struct wined3d_context_gl *context_gl)
+ {
+     struct wined3d_buffer *buffer = buffer_from_resource(srv_gl->v.resource);
++    bool created;
+ 
+     assert(!srv_gl->bo_user.valid);
+ 
+-    create_buffer_view(&srv_gl->gl_view, &context_gl->c, &srv_gl->v.desc, buffer, srv_gl->v.format);
++    created = create_buffer_view(&srv_gl->gl_view, &context_gl->c, &srv_gl->v.desc, buffer, srv_gl->v.format);
+     srv_gl->bo_user.valid = true;
+-    list_add_head(&buffer->buffer_object->users, &srv_gl->bo_user.entry);
++    if (created)
++        list_add_head(&buffer->buffer_object->users, &srv_gl->bo_user.entry);
+ }
+ 
+ static void wined3d_shader_resource_view_gl_cs_init(void *object)
+@@ -1090,11 +1096,13 @@ static void wined3d_shader_resource_view_gl_cs_init(void *object)
+     {
+         struct wined3d_buffer *buffer = buffer_from_resource(resource);
+         struct wined3d_context *context;
++        bool created;
+ 
+         context = context_acquire(resource->device, NULL, 0);
+-        create_buffer_view(&view_gl->gl_view, context, desc, buffer, view_format);
++        created = create_buffer_view(&view_gl->gl_view, context, desc, buffer, view_format);
+         view_gl->bo_user.valid = true;
+-        list_add_head(&buffer->buffer_object->users, &view_gl->bo_user.entry);
++        if (created)
++            list_add_head(&buffer->buffer_object->users, &view_gl->bo_user.entry);
+         context_release(context);
+     }
+     else
+@@ -1788,6 +1796,7 @@ void wined3d_unordered_access_view_gl_clear(struct wined3d_unordered_access_view
+         wined3d_buffer_acquire_bo_for_write(buffer, &context_gl->c);
+         wined3d_buffer_load_location(buffer, &context_gl->c, WINED3D_LOCATION_BUFFER);
+     }
++    wined3d_buffer_validate_location(buffer, WINED3D_LOCATION_BUFFER);
+     wined3d_unordered_access_view_invalidate_location(&view_gl->v, ~WINED3D_LOCATION_BUFFER);
+ 
+     bo_gl = wined3d_bo_gl(buffer->buffer_object);
+@@ -1841,11 +1850,13 @@ void wined3d_unordered_access_view_gl_update(struct wined3d_unordered_access_vie
+         struct wined3d_context_gl *context_gl)
+ {
+     struct wined3d_buffer *buffer = buffer_from_resource(uav_gl->v.resource);
++    bool created;
+ 
+     assert(!uav_gl->bo_user.valid);
+-    create_buffer_view(&uav_gl->gl_view, &context_gl->c, &uav_gl->v.desc, buffer, uav_gl->v.format);
++    created = create_buffer_view(&uav_gl->gl_view, &context_gl->c, &uav_gl->v.desc, buffer, uav_gl->v.format);
+     uav_gl->bo_user.valid = true;
+-    list_add_head(&buffer->buffer_object->users, &uav_gl->bo_user.entry);
++    if (created)
++        list_add_head(&buffer->buffer_object->users, &uav_gl->bo_user.entry);
+ }
+ 
+ static void wined3d_unordered_access_view_gl_cs_init(void *object)
+@@ -1864,11 +1875,13 @@ static void wined3d_unordered_access_view_gl_cs_init(void *object)
+         struct wined3d_device_gl *device_gl = wined3d_device_gl(resource->device);
+         struct wined3d_buffer *buffer = buffer_from_resource(resource);
+         struct wined3d_context_gl *context_gl;
++        bool created;
+ 
+         context_gl = wined3d_context_gl(context_acquire(&device_gl->d, NULL, 0));
+-        create_buffer_view(&view_gl->gl_view, &context_gl->c, desc, buffer, view_gl->v.format);
++        created = create_buffer_view(&view_gl->gl_view, &context_gl->c, desc, buffer, view_gl->v.format);
+         view_gl->bo_user.valid = true;
+-        list_add_head(&buffer->buffer_object->users, &view_gl->bo_user.entry);
++        if (created)
++            list_add_head(&buffer->buffer_object->users, &view_gl->bo_user.entry);
+         if (desc->flags & (WINED3D_VIEW_BUFFER_COUNTER | WINED3D_VIEW_BUFFER_APPEND))
+         {
+             struct wined3d_bo_gl *bo = &view_gl->counter_bo;
 diff --git a/dlls/wined3d/wined3d_private.h b/dlls/wined3d/wined3d_private.h
 index dcce9a3..a0077de 100644
 --- a/dlls/wined3d/wined3d_private.h
@@ -11371,6 +12523,18 @@ index dcce9a3..a0077de 100644
          if (head == tail) /* Queue empty. */
              break;
  
+diff --git a/dlls/wined3d/wined3d_vk.h b/dlls/wined3d/wined3d_vk.h
+index 36124f7..47b34b5 100644
+--- a/dlls/wined3d/wined3d_vk.h
++++ b/dlls/wined3d/wined3d_vk.h
+@@ -816,6 +816,7 @@ void wined3d_context_vk_image_barrier(struct wined3d_context_vk *context_vk,
+         VkImageLayout new_layout, VkImage image, const VkImageSubresourceRange *range);
+ HRESULT wined3d_context_vk_init(struct wined3d_context_vk *context_vk,
+         struct wined3d_swapchain *swapchain);
++void wined3d_context_vk_remove_graphics_pipelines(struct wined3d_context_vk *context_vk, VkShaderModule vk_module);
+ void wined3d_context_vk_submit_command_buffer(struct wined3d_context_vk *context_vk,
+         unsigned int wait_semaphore_count, const VkSemaphore *wait_semaphores, const VkPipelineStageFlags *wait_stages,
+         unsigned int signal_semaphore_count, const VkSemaphore *signal_semaphores);
 diff --git a/dlls/winedmo/Makefile.in b/dlls/winedmo/Makefile.in
 index 9b33d85..c7a563a 100644
 --- a/dlls/winedmo/Makefile.in
@@ -11759,7 +12923,7 @@ index 7efe299..14d49f0 100644
  	cocoa_main.m \
  	cocoa_opengl.m \
 diff --git a/dlls/winemac.drv/cocoa_app.m b/dlls/winemac.drv/cocoa_app.m
-index 37f7c85..5dfc724 100644
+index 37f7c85..0d85167 100644
 --- a/dlls/winemac.drv/cocoa_app.m
 +++ b/dlls/winemac.drv/cocoa_app.m
 @@ -104,6 +104,7 @@ @interface WineApplicationController ()
@@ -11906,7 +13070,7 @@ index 37f7c85..5dfc724 100644
      }
  
      - (void) applicationDidUnhide:(NSNotification*)aNotification
-@@ -2595,6 +2644,57 @@ void macdrv_set_application_icon(CFArrayRef images)
+@@ -2595,6 +2644,67 @@ void macdrv_set_application_icon(CFArrayRef images)
      });
  }
  
@@ -11956,7 +13120,17 @@ index 37f7c85..5dfc724 100644
 +        NSMenuItem* item = [[NSApp mainMenu] numberOfItems] ? [[NSApp mainMenu] itemAtIndex:0] : nil;
 +
 +        set_launch_services_display_name(appName);
-+        if ([item submenu]) [[item submenu] setTitle:appName];
++        /* The menu bar shows the application menu's own title ("Wine"), so
++         * rename it, and its Hide and Quit items, too. */
++        [item setTitle:appName];
++        [[item submenu] setTitle:appName];
++        for (NSMenuItem* entry in [[item submenu] itemArray])
++        {
++            if ([entry action] == @selector(hide:))
++                [entry setTitle:[NSString stringWithFormat:WineLocalizedString(STRING_MENU_ITEM_HIDE_APPNAME), appName]];
++            else if ([entry action] == @selector(terminate:))
++                [entry setTitle:[NSString stringWithFormat:WineLocalizedString(STRING_MENU_ITEM_QUIT_APPNAME), appName]];
++        }
 +        [appName release];
 +    });
 +}
@@ -12208,10 +13382,46 @@ index c15aefe..fb014ca 100644
          [oldView release];
  
 diff --git a/dlls/winemac.drv/cocoa_window.m b/dlls/winemac.drv/cocoa_window.m
-index 3447627..d7f2036 100644
+index 3447627..ff28e32 100644
 --- a/dlls/winemac.drv/cocoa_window.m
 +++ b/dlls/winemac.drv/cocoa_window.m
-@@ -3749,6 +3749,103 @@ - (void) dealloc
+@@ -243,6 +243,7 @@ @interface WineContentView : WineBaseView <NSTextInput, NSViewLayerContentScaleD
+     int backingSize[2];
+ 
+     WineMetalView *_metalView;
++@public
+     NSMutableDictionary<NSNumber*, CALayerHost*>* _caLayerHosts;
+ }
+ 
+@@ -256,7 +257,7 @@ - (void) wine_getBackingSize:(int*)outBackingSize;
+     - (void) wine_setBackingSize:(const int*)newBackingSize;
+ 
+     - (WineMetalView*) newMetalViewWithDevice:(id<MTLDevice>)device;
+-    - (void) addCALayerHostViewWithContextId:(CAContextID)contextId;
++    - (void) addCALayerHostViewWithContextId:(CAContextID)contextId hwnd:(void*)hwnd hidden:(BOOL)hidden;
+     - (void) removeCALayerHostView:(CAContextID)contextId;
+ 
+ @end
+@@ -554,7 +555,7 @@ - (WineMetalView*) newMetalViewWithDevice:(id<MTLDevice>)device
+         return _metalView;
+     }
+ 
+-    - (void) addCALayerHostViewWithContextId:(CAContextID)contextId
++    - (void) addCALayerHostViewWithContextId:(CAContextID)contextId hwnd:(void*)hwnd hidden:(BOOL)hidden
+     {
+         if (!_caLayerHosts)
+             _caLayerHosts = [[NSMutableDictionary alloc] init];
+@@ -567,6 +568,9 @@ - (void) addCALayerHostViewWithContextId:(CAContextID)contextId
+         host.contentsScale = retina_on ? 2.0 : 1.0;
+         host.frame = self.layer.bounds;
+         host.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
++        /* Barrique: the other process's window it shows, to hide it with its ancestors */
++        [host setValue:@((unsigned long)hwnd) forKey:@"wineHwnd"];
++        host.hidden = hidden;
+ 
+         [self.layer addSublayer:host];
+         [_caLayerHosts setObject:host forKey:@(contextId)];
+@@ -3749,6 +3753,107 @@ - (void) dealloc
  
  @end
  
@@ -12287,6 +13497,10 @@ index 3447627..d7f2036 100644
 +        remote->container.frame = cgrect_mac_from_win(container_rect);
 +        remote->clip.frame = cgrect_mac_from_win(clip_rect);
 +        remote->content.frame = cgrect_mac_from_win(content_rect);
++        /* Retina mode may have changed since the surface was created (an app
++         * switched the display mode): the surface's pixels follow it, so must
++         * the scale, or the content shows at half size over stale pixels */
++        remote->content.contentsScale = retina_on ? 2.0 : 1.0;
 +        remote->content.contents = surface;
 +        [CATransaction commit];
 +        [CATransaction flush];
@@ -12315,6 +13529,189 @@ index 3447627..d7f2036 100644
  id<WineMetalSwapChain> macdrv_create_view_swapchain(WineContentView *view)
  {
  @autoreleasepool
+@@ -3781,7 +3886,7 @@ void macdrv_destroy_swapchain(id<WineMetalSwapChain> swapchain)
+ }
+ }
+ 
+-void macdrv_window_create_ca_layer_host_view(WineWindow *window, unsigned int context_id)
++void macdrv_window_create_ca_layer_host_view(WineWindow *window, unsigned int context_id, void *hwnd, int hidden)
+ {
+ @autoreleasepool
+ {
+@@ -3789,9 +3894,61 @@ void macdrv_window_create_ca_layer_host_view(WineWindow *window, unsigned int co
+         NSView* content_view = [window contentView];
+ 
+         if ([content_view isKindOfClass:[WineContentView class]])
+-            [(WineContentView*)content_view addCALayerHostViewWithContextId:context_id];
++            [(WineContentView*)content_view addCALayerHostViewWithContextId:context_id hwnd:hwnd hidden:hidden];
++    });
++}
++}
++
++/* Barrique: the remote layers a window shows: up to max context ids and the
++ * other processes' windows they come from; returns how many there are */
++int macdrv_window_get_ca_layer_hosts(WineWindow *window, unsigned int *ids, void **hwnds, int max)
++{
++    __block int count = 0;
++
++    OnMainThread(^{
++        NSView* content_view = [window contentView];
++        NSDictionary* hosts;
++
++        if (![content_view isKindOfClass:[WineContentView class]]) return;
++        hosts = ((WineContentView*)content_view)->_caLayerHosts;
++        for (NSNumber* key in hosts)
++        {
++            if (count < max)
++            {
++                ids[count] = [key unsignedIntValue];
++                hwnds[count] = (void*)[[[hosts objectForKey:key] valueForKey:@"wineHwnd"] unsignedLongValue];
++            }
++            count++;
++        }
+     });
++    return MIN(count, max);
+ }
++
++void macdrv_window_set_ca_layer_host_hidden(WineWindow *window, unsigned int context_id, int hidden)
++{
++    OnMainThreadAsync(^{
++        NSView* content_view = [window contentView];
++        CALayerHost* host;
++
++        if (![content_view isKindOfClass:[WineContentView class]]) return;
++        host = [((WineContentView*)content_view)->_caLayerHosts objectForKey:@(context_id)];
++        if (host && host.hidden != !!hidden)
++        {
++            [CATransaction begin];
++            [CATransaction setDisableActions:YES];
++            host.hidden = !!hidden;
++            /* a window shown again (a dialog, a page) goes on top of its siblings */
++            if (!hidden)
++            {
++                CALayer* superlayer = host.superlayer;
++                [host retain];
++                [host removeFromSuperlayer];
++                [superlayer addSublayer:host];
++                [host release];
++            }
++            [CATransaction commit];
++        }
++    });
+ }
+ 
+ void macdrv_window_release_ca_layer_host_view(WineWindow *window, unsigned int context_id)
+diff --git a/dlls/winemac.drv/display.c b/dlls/winemac.drv/display.c
+index d045ff1..5641afc 100644
+--- a/dlls/winemac.drv/display.c
++++ b/dlls/winemac.drv/display.c
+@@ -656,6 +656,95 @@ static CFArrayRef copy_display_modes(CGDirectDisplayID display, BOOL include_uns
+ }
+ 
+ 
++/***********************************************************************
++ *              macdrv_set_app_display_mode
++ *
++ * Barrique: switch the main display to the mode the app's DisplayMode option
++ * names (in points), for games that only offer borderless fullscreen and so
++ * render at the desktop size: in Retina mode that is 4x the pixels. A mode
++ * other than the original one turns Retina mode off in every process of the
++ * prefix (see check_retina_status()), so they all agree on the screen size.
++ * macOS puts the original mode back when this process exits, crashes included.
++ *
++ * In a HiDPI mode the app's frames are then upscaled to the screen's pixels by
++ * MoltenVK with MetalFX (MVK_BARRIQUE_UPSCALE) instead of by a bilinear stretch
++ * in the window server; BARRIQUE_METALFX=0 turns that off.
++ */
++static void set_app_upscale(CGDisplayModeRef mode)
++{
++    const char *opt = getenv("BARRIQUE_METALFX");
++    size_t width = CGDisplayModeGetWidth(mode), pixels = CGDisplayModeGetPixelWidth(mode);
++    char buf[16];
++
++    if ((opt && opt[0] == '0') || !width || pixels <= width) return;
++    snprintf(buf, sizeof(buf), "%.3f", (double)pixels / width);
++    setenv("MVK_BARRIQUE_UPSCALE", buf, 0);
++    TRACE("MetalFX upscale %s\n", buf);
++}
++
++void macdrv_set_app_display_mode(unsigned int width, unsigned int height)
++{
++    CGDirectDisplayID display = CGMainDisplayID();
++    CGDisplayModeRef current, mode, best = NULL;
++    CFDictionaryRef options;
++    CFArrayRef modes;
++    CFIndex i, count;
++    double refresh;
++
++    if (!(current = CGDisplayCopyDisplayMode(display)))
++        return;
++    refresh = CGDisplayModeGetRefreshRate(current);
++    if (CGDisplayModeGetWidth(current) == width && CGDisplayModeGetHeight(current) == height)
++    {
++        set_app_upscale(current);
++        CGDisplayModeRelease(current);
++        return;
++    }
++
++    options = CFDictionaryCreate(NULL, (const void **)&kCGDisplayShowDuplicateLowResolutionModes,
++                                 (const void **)&kCFBooleanTrue, 1, &kCFTypeDictionaryKeyCallBacks,
++                                 &kCFTypeDictionaryValueCallBacks);
++    modes = CGDisplayCopyAllDisplayModes(display, options);
++    if (options) CFRelease(options);
++    if (!modes)
++    {
++        CGDisplayModeRelease(current);
++        return;
++    }
++
++    count = CFArrayGetCount(modes);
++    for (i = 0; i < count; i++)
++    {
++        mode = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
++        if (CGDisplayModeGetWidth(mode) != width || CGDisplayModeGetHeight(mode) != height ||
++            !CGDisplayModeIsUsableForDesktopGUI(mode))
++            continue;
++        /* same refresh rate as now, then the most pixels (HiDPI) */
++        if (!best || (CGDisplayModeGetRefreshRate(mode) == refresh) > (CGDisplayModeGetRefreshRate(best) == refresh) ||
++            ((CGDisplayModeGetRefreshRate(mode) == refresh) == (CGDisplayModeGetRefreshRate(best) == refresh) &&
++             CGDisplayModeGetPixelWidth(mode) > CGDisplayModeGetPixelWidth(best)))
++            best = mode;
++    }
++
++    /* the original mode must be known before it changes */
++    init_original_display_mode();
++
++    if (!best)
++        WARN("no %ux%u display mode\n", width, height);
++    else if (CGDisplaySetDisplayMode(display, best, NULL) != kCGErrorSuccess)
++        WARN("failed to set the %ux%u display mode\n", width, height);
++    else
++    {
++        TRACE("display mode %ux%u (%zux%zu pixels) for this app\n", width, height,
++              CGDisplayModeGetPixelWidth(best), CGDisplayModeGetPixelHeight(best));
++        set_app_upscale(best);
++        check_retina_status();
++    }
++
++    CFRelease(modes);
++    CGDisplayModeRelease(current);
++}
++
+ void check_retina_status(void)
+ {
+     if (retina_enabled)
+@@ -668,7 +757,10 @@ void check_retina_status(void)
+         free_display_mode_descriptor(desc);
+ 
+         if (new_value != retina_on)
++        {
++            TRACE("Retina mode %s\n", new_value ? "on" : "off");
+             macdrv_set_cocoa_retina_mode(new_value);
++        }
+     }
+ }
+ 
 diff --git a/dlls/winemac.drv/dllmain.c b/dlls/winemac.drv/dllmain.c
 index bbd528d..9382923 100644
 --- a/dlls/winemac.drv/dllmain.c
@@ -12424,7 +13821,7 @@ index 7fb45f3..9954abd 100644
      images = CFArrayCreateMutable(NULL, count, &kCFTypeArrayCallBacks);
      if (!images)
 diff --git a/dlls/winemac.drv/macdrv.h b/dlls/winemac.drv/macdrv.h
-index 92bcd2f..114d36c 100644
+index 92bcd2f..12f4295 100644
 --- a/dlls/winemac.drv/macdrv.h
 +++ b/dlls/winemac.drv/macdrv.h
 @@ -84,6 +84,7 @@
@@ -12435,8 +13832,24 @@ index 92bcd2f..114d36c 100644
  
  extern const char* debugstr_cf(CFTypeRef t);
  
+@@ -136,6 +137,7 @@ static inline RECT rect_from_cgrect(CGRect cgrect)
+     WM_MACDRV_ACTIVATE_ON_FOLLOWING_FOCUS,
+     WM_MACDRV_CREATE_REMOTE_LAYER,
+     WM_MACDRV_RELEASE_REMOTE_LAYER,
++    WM_MACDRV_UPDATE_REMOTE_LAYERS,
+     WM_MACDRV_INACTIVE_WINDOW_COMMAND,
+ };
+ 
+@@ -315,6 +317,7 @@ extern CGImageRef create_cgimage_from_icon_bitmaps(HDC hdc, HANDLE icon, HBITMAP
+ extern void macdrv_status_item_mouse_move(const macdrv_event *event);
+ 
+ extern void check_retina_status(void);
++extern void macdrv_set_app_display_mode(unsigned int width, unsigned int height);
+ extern void init_user_driver(void);
+ 
+ extern struct format_entry *get_format_entries(CFTypeRef pasteboard, UINT *entries_size);
 diff --git a/dlls/winemac.drv/macdrv_cocoa.h b/dlls/winemac.drv/macdrv_cocoa.h
-index dd332b6..5950756 100644
+index dd332b6..9926226 100644
 --- a/dlls/winemac.drv/macdrv_cocoa.h
 +++ b/dlls/winemac.drv/macdrv_cocoa.h
 @@ -193,6 +193,7 @@ static inline CGPoint cgpoint_win_from_mac(CGPoint point)
@@ -12463,7 +13876,7 @@ index dd332b6..5950756 100644
              unsigned long   time_ms;
          }                                           mouse_scroll;
          struct {
-@@ -501,8 +504,15 @@ extern void macdrv_order_cocoa_window(WineWindow *window, WineWindow *prev,
+@@ -501,11 +504,20 @@ extern void macdrv_order_cocoa_window(WineWindow *window, WineWindow *prev,
  extern WineMetalView *macdrv_view_create_metal_view(WineContentView *view, MTLDevice_id device);
  extern CAMetalLayer *macdrv_view_get_metal_layer(WineMetalView *view);
  extern void macdrv_view_release_metal_view(WineMetalView *view);
@@ -12478,12 +13891,25 @@ index dd332b6..5950756 100644
 +extern void macdrv_destroy_remote_surface(void* remote);
  extern CAMetalLayer *macdrv_swapchain_get_layer(WineMetalSwapChain_id swapchain);
  extern void macdrv_destroy_swapchain(WineMetalSwapChain_id swapchain);
- extern void macdrv_window_create_ca_layer_host_view(WineWindow *window, unsigned int context_id);
+-extern void macdrv_window_create_ca_layer_host_view(WineWindow *window, unsigned int context_id);
++extern void macdrv_window_create_ca_layer_host_view(WineWindow *window, unsigned int context_id, void *hwnd, int hidden);
++extern int macdrv_window_get_ca_layer_hosts(WineWindow *window, unsigned int *ids, void **hwnds, int max);
++extern void macdrv_window_set_ca_layer_host_hidden(WineWindow *window, unsigned int context_id, int hidden);
+ extern void macdrv_window_release_ca_layer_host_view(WineWindow *window, unsigned int context_id);
+ extern void macdrv_create_remote_layer(void* hwnd, unsigned int context_id);
+ extern void macdrv_release_remote_layer(void* hwnd, unsigned int context_id);
 diff --git a/dlls/winemac.drv/macdrv_main.c b/dlls/winemac.drv/macdrv_main.c
-index cc3d3b3..6aab523 100644
+index cc3d3b3..7426333 100644
 --- a/dlls/winemac.drv/macdrv_main.c
 +++ b/dlls/winemac.drv/macdrv_main.c
-@@ -57,6 +57,7 @@ bool enable_app_nap = false;
+@@ -52,11 +52,14 @@ bool cursor_clipping_locks_windows = true;
+ bool use_precise_scrolling = true;
+ int gl_surface_mode = GL_SURFACE_IN_FRONT_OPAQUE;
+ bool retina_enabled = false;
++/* Barrique: AppDefaults\<app.exe>\Mac Driver\DisplayMode, see macdrv_set_app_display_mode() */
++static unsigned int app_display_width, app_display_height;
+ bool enable_app_nap = false;
+ 
  pthread_key_t macdrv_thread_data_key = 0;
  UINT64 app_icon_callback = 0;
  UINT64 app_quit_request_callback = 0;
@@ -12491,7 +13917,33 @@ index cc3d3b3..6aab523 100644
  
  CFDictionaryRef localized_strings;
  
-@@ -420,6 +421,7 @@ static NTSTATUS macdrv_init(void *arg)
+@@ -361,6 +364,25 @@ static void setup_options(void)
+     if (!get_config_key(hkey, appkey, "EnableAppNap", buffer, sizeof(buffer)))
+         enable_app_nap = IS_OPTION_TRUE(buffer[0]);
+ 
++    /* Barrique: "<width>x<height>" in points, app key only */
++    if (appkey && !get_config_key(NULL, appkey, "DisplayMode", buffer, sizeof(buffer)))
++    {
++        unsigned int w = 0, h = 0;
++        WCHAR *q = buffer;
++
++        while (*q >= '0' && *q <= '9') w = w * 10 + *q++ - '0';
++        if (*q == 'x' || *q == 'X')
++        {
++            q++;
++            while (*q >= '0' && *q <= '9') h = h * 10 + *q++ - '0';
++        }
++        if (w && h)
++        {
++            app_display_width = w;
++            app_display_height = h;
++        }
++    }
++
+     /* Don't use appkey.  The DPI and monitor sizes should be consistent for all
+        processes in the prefix. */
+     if (!get_config_key(hkey, NULL, "RetinaMode", buffer, sizeof(buffer)))
+@@ -420,6 +442,7 @@ static NTSTATUS macdrv_init(void *arg)
  
      app_icon_callback = params->app_icon_callback;
      app_quit_request_callback = params->app_quit_request_callback;
@@ -12499,7 +13951,17 @@ index cc3d3b3..6aab523 100644
  
      status = SessionGetInfo(callerSecuritySession, NULL, &attributes);
      if (status != noErr || !(attributes & sessionHasGraphicAccess))
-@@ -611,12 +613,14 @@ static NTSTATUS wow64_init(void *arg)
+@@ -437,6 +460,9 @@ static NTSTATUS macdrv_init(void *arg)
+         return STATUS_UNSUCCESSFUL;
+     }
+ 
++    if (app_display_width)
++        macdrv_set_app_display_mode(app_display_width, app_display_height);
++
+     init_user_driver();
+     return STATUS_SUCCESS;
+ }
+@@ -611,12 +637,14 @@ static NTSTATUS wow64_init(void *arg)
          ULONG strings;
          UINT64 app_icon_callback;
          UINT64 app_quit_request_callback;
@@ -12559,7 +14021,7 @@ index 5963edc..69676ef 100644
                           event->mouse_scroll.x_scroll, FALSE, event->mouse_scroll.time_ms);
  }
 diff --git a/dlls/winemac.drv/surface.c b/dlls/winemac.drv/surface.c
-index b688052..09ee810 100644
+index b688052..9abbde3 100644
 --- a/dlls/winemac.drv/surface.c
 +++ b/dlls/winemac.drv/surface.c
 @@ -48,6 +48,9 @@ struct macdrv_window_surface
@@ -12651,7 +14113,7 @@ index b688052..09ee810 100644
 +        {
 +            surface->root = NtUserGetAncestor(hwnd, GA_ROOT);
 +            if ((surface->remote = macdrv_create_remote_surface(&surface->context_id)))
-+                NtUserPostMessage(surface->root, WM_MACDRV_CREATE_REMOTE_LAYER, 0, surface->context_id);
++                NtUserPostMessage(surface->root, WM_MACDRV_CREATE_REMOTE_LAYER, (WPARAM)hwnd, surface->context_id);
 +            TRACE("remote surface for %p in %p, context %u\n", hwnd, surface->root, surface->context_id);
 +        }
          surface->front_buffer = io_surface1;
@@ -12681,7 +14143,7 @@ index dc22da0..652c21a 100644
 +#endif
  }
 diff --git a/dlls/winemac.drv/window.c b/dlls/winemac.drv/window.c
-index e025823..e1a06bc 100644
+index e025823..735fced 100644
 --- a/dlls/winemac.drv/window.c
 +++ b/dlls/winemac.drv/window.c
 @@ -787,12 +787,28 @@ void activate_on_following_focus(void)
@@ -12713,7 +14175,76 @@ index e025823..e1a06bc 100644
  }
  
  
-@@ -1618,6 +1634,16 @@ BOOL macdrv_WindowPosChanging(HWND hwnd, UINT swp_flags, BOOL shaped, const stru
+@@ -1546,6 +1562,8 @@ void macdrv_UpdateLayeredWindow(HWND hwnd, BYTE alpha, UINT flags)
+ /**********************************************************************
+  *              WindowMessage   (MACDRV.@)
+  */
++static void update_remote_layers_visibility(HWND root);
++
+ LRESULT macdrv_WindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+ {
+     struct macdrv_win_data *data;
+@@ -1572,10 +1590,15 @@ LRESULT macdrv_WindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+         if ((data = get_win_data(hwnd)))
+         {
+             TRACE("WM_MACDRV_CREATE_REMOTE_LAYER context_id %u\n", (unsigned int)lp);
+-            if (data->cocoa_window) macdrv_window_create_ca_layer_host_view(data->cocoa_window, (unsigned int)lp);
++            if (data->cocoa_window)
++                macdrv_window_create_ca_layer_host_view(data->cocoa_window, (unsigned int)lp, (void *)wp,
++                                                        wp && !NtUserIsWindowVisible((HWND)wp));
+             release_win_data(data);
+         }
+         return 0;
++    case WM_MACDRV_UPDATE_REMOTE_LAYERS:
++        update_remote_layers_visibility(hwnd);
++        return 0;
+     case WM_MACDRV_RELEASE_REMOTE_LAYER:
+         if ((data = get_win_data(hwnd)))
+         {
+@@ -1603,6 +1626,42 @@ void macdrv_release_remote_layer(void* hwnd_ptr, unsigned int context_id)
+ }
+ 
+ 
++/* Barrique: hide the remote layers of a root window whose windows are not
++ * visible any more (an ancestor in the root's process was hidden), show them again */
++static void update_remote_layers_visibility(HWND root)
++{
++    struct macdrv_win_data *data;
++    unsigned int ids[64];
++    void *hwnds[64];
++    WineWindow *window;
++    int i, count;
++
++    if (!root) return;
++    if (!(data = get_win_data(root)))
++    {
++        /* the root belongs to another process: it holds the layers */
++        DWORD pid = 0;
++        if (NtUserGetWindowThread(root, &pid) && pid != GetCurrentProcessId())
++            NtUserPostMessage(root, WM_MACDRV_UPDATE_REMOTE_LAYERS, 0, 0);
++        return;
++    }
++    window = data->cocoa_window;
++    release_win_data(data);
++    if (!window) return;
++
++    count = macdrv_window_get_ca_layer_hosts(window, ids, hwnds, ARRAY_SIZE(ids));
++    for (i = 0; i < count; i++)
++    {
++        BOOL visible;
++
++        if (!hwnds[i]) continue;
++        visible = NtUserIsWindowVisible(hwnds[i]);
++        TRACE("remote layer %u for %p %s\n", ids[i], hwnds[i], visible ? "shown" : "hidden");
++        macdrv_window_set_ca_layer_host_hidden(window, ids[i], !visible);
++    }
++}
++
++
+ /***********************************************************************
+  *              WindowPosChanging   (MACDRV.@)
+  */
+@@ -1618,6 +1677,16 @@ BOOL macdrv_WindowPosChanging(HWND hwnd, UINT swp_flags, BOOL shaped, const stru
  
      ret = !!data->cocoa_window; /* use default surface if we don't have a window */
      release_win_data(data);
@@ -12730,7 +14261,27 @@ index e025823..e1a06bc 100644
  
      return ret;
  }
-@@ -2203,3 +2229,206 @@ void init_win_context(void)
+@@ -1668,7 +1737,18 @@ void macdrv_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UINT
+     TRACE("win %p/%p new_rects %s style %08x flags %08x surface %p\n", hwnd, data->cocoa_window,
+           debugstr_window_rects(new_rects), new_style, swp_flags, surface);
+ 
+-    if (!data->cocoa_window) goto done;
++    if (!data->cocoa_window)
++    {
++        /* Barrique: hiding or showing a child may hide or show other processes'
++         * windows inside it, shown through remote layers in the root window */
++        if (swp_flags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW))
++        {
++            release_win_data(data);
++            update_remote_layers_visibility(NtUserGetAncestor(hwnd, GA_ROOT));
++            return;
++        }
++        goto done;
++    }
+ 
+     if (data->on_screen)
+     {
+@@ -2203,3 +2283,206 @@ void init_win_context(void)
      pthread_mutex_init(&win_data_mutex, &attr);
      pthread_mutexattr_destroy(&attr);
  }
@@ -16676,10 +18227,32 @@ index ef1287a..c2af84f 100644
      default:
          filter_out = FALSE;
 diff --git a/dlls/wow64/syscall.c b/dlls/wow64/syscall.c
-index d6fea09..8133c68 100644
+index d6fea09..7bd60ee 100644
 --- a/dlls/wow64/syscall.c
 +++ b/dlls/wow64/syscall.c
-@@ -1212,6 +1212,9 @@ NTSTATUS WINAPI Wow64SystemServiceEx( UINT num, UINT *args )
+@@ -212,6 +212,7 @@ static void __attribute__((used)) call_user_exception_dispatcher( EXCEPTION_RECO
+             I386_CONTEXT ctx = { CONTEXT_I386_ALL };
+             CONTEXT_EX *context_ex, *src_ex = NULL;
+             ULONG esp, flags, context_length;
++            WOW64_CPU_AREA_INFO cpu_area;
+ 
+             C_ASSERT( offsetof(struct exc_stack_layout32, context) == 0x58 );
+ 
+@@ -233,6 +234,13 @@ static void __attribute__((used)) call_user_exception_dispatcher( EXCEPTION_RECO
+                 if ((ctx64->ContextFlags & CONTEXT_AMD64_XSTATE) == CONTEXT_AMD64_XSTATE)
+                     src_ex = (CONTEXT_EX *)(ctx64 + 1);
+             }
++            else if (!RtlWow64GetCpuAreaInfo( NtCurrentTeb()->TlsSlots[WOW64_TLS_CPURESERVED], 0, &cpu_area ))
++            {
++                I386_CONTEXT *ctx32 = cpu_area.Context;
++
++                if ((ctx32->ContextFlags & CONTEXT_I386_XSTATE) == CONTEXT_I386_XSTATE)
++                    src_ex = (CONTEXT_EX *)(ctx32 + 1);
++            }
+ 
+             flags = ctx.ContextFlags;
+             if (src_ex) flags |= CONTEXT_I386_XSTATE;
+@@ -1212,6 +1220,9 @@ NTSTATUS WINAPI Wow64SystemServiceEx( UINT num, UINT *args )
      }
      status = wow64_syscall( args, table->ServiceTable[id] );
      free_temp_data();
@@ -16689,7 +18262,7 @@ index d6fea09..8133c68 100644
      return status;
  }
  
-@@ -1578,6 +1581,8 @@ void WINAPI Wow64ProcessPendingCrossProcessItems(void)
+@@ -1578,6 +1589,8 @@ void WINAPI Wow64ProcessPendingCrossProcessItems(void)
          return;
      }
  
@@ -16698,7 +18271,7 @@ index d6fea09..8133c68 100644
      while (entry)
      {
          switch (entry->id)
-@@ -1585,32 +1590,32 @@ void WINAPI Wow64ProcessPendingCrossProcessItems(void)
+@@ -1585,32 +1598,32 @@ void WINAPI Wow64ProcessPendingCrossProcessItems(void)
          case CrossProcessPreVirtualAlloc:
          case CrossProcessPostVirtualAlloc:
              if (!pBTCpuNotifyMemoryAlloc) break;
@@ -17088,6 +18661,27 @@ index 956e386..83957c4 100644
  static inline ULONG get_ulong( UINT **args ) { return *(*args)++; }
  static inline HANDLE get_handle( UINT **args ) { return LongToHandle( *(*args)++ ); }
  static inline void *get_ptr( UINT **args ) { return ULongToPtr( *(*args)++ ); }
+diff --git a/include/ddk/wdm.h b/include/ddk/wdm.h
+index bce1342..2e49a47 100644
+--- a/include/ddk/wdm.h
++++ b/include/ddk/wdm.h
+@@ -1472,12 +1472,13 @@ typedef struct _KUSER_SHARED_DATA {
+     LARGE_INTEGER TimeZoneBiasEffectiveStart;              /* 0x3c8 */
+     LARGE_INTEGER TimeZoneBiasEffectiveEnd;                /* 0x3d0 */
+     XSTATE_CONFIGURATION XState;                           /* 0x3d8 */
+-    KSYSTEM_TIME FeatureConfigurationChangeStamp;          /* 0x720 */
+-    ULONG Spare;
+     ULONG64 UserPointerAuthMask;                           /* 0x730 */
++    XSTATE_CONFIGURATION XStateArm64;                      /* 0x738 */
++    KSYSTEM_TIME FeatureConfigurationChangeStamp;          /* 0xa90 */
++    ULONG Spare;                                           /* 0xa9c */
+ } KUSER_SHARED_DATA, *PKUSER_SHARED_DATA;
+ 
+-C_ASSERT( sizeof(KUSER_SHARED_DATA) == 0x738 );
++C_ASSERT( sizeof(KUSER_SHARED_DATA) == 0xaa0 );
+ 
+ #define SHARED_GLOBAL_FLAGS_QPC_BYPASS_ENABLED 0x01
+ #define SHARED_GLOBAL_FLAGS_QPC_BYPASS_USE_HV_PAGE 0x02
 diff --git a/include/wine/mfinternal.idl b/include/wine/mfinternal.idl
 index f1c1f8c..e050bd1 100644
 --- a/include/wine/mfinternal.idl
@@ -17195,10 +18789,92 @@ index 5c77d0c..4b22708 100644
  extern DECLSPEC_EXPORT const unixlib_entry_t __wine_unix_call_funcs[];
  extern DECLSPEC_EXPORT const unixlib_entry_t __wine_unix_call_wow64_funcs[];
 diff --git a/include/winnt.h b/include/winnt.h
-index 4b684fc..5730fcc 100644
+index 4b684fc..f186b93 100644
 --- a/include/winnt.h
 +++ b/include/winnt.h
-@@ -2726,6 +2726,14 @@ static FORCEINLINE struct _TEB * WINAPI NtCurrentTeb(void)
+@@ -1611,7 +1611,30 @@ typedef struct _XSTATE_CONFIGURATION
+     ULONG64 EnabledUserVisibleSupervisorFeatures;
+     ULONG64 ExtendedFeatureDisableFeatures;
+     ULONG AllNonLargeFeatureSize;
+-    ULONG Spare;
++    union
++    {
++        struct
++        {
++            DWORD Amd64Spare1[3];
++        };
++        struct
++        {
++            WORD MaxSveVectorLength;
++            WORD MaxSmeVectorLength;
++            WORD SmeZTRegisterCount;
++            union
++            {
++                WORD Arm64Flags;
++                struct
++                {
++                    WORD SmeFa64 : 1;
++                };
++            };
++            BYTE SupportedSmeVectorLengths;
++            BYTE Arm64Spare[3];
++        };
++    };
++    ULONG64 Spare;
+ } XSTATE_CONFIGURATION, *PXSTATE_CONFIGURATION;
+ 
+ typedef struct DECLSPEC_ALIGN(8) _XSAVE_AREA_HEADER
+@@ -1622,6 +1645,49 @@ typedef struct DECLSPEC_ALIGN(8) _XSAVE_AREA_HEADER
+ }
+ XSAVE_AREA_HEADER, *PXSAVE_AREA_HEADER;
+ 
++typedef struct _XSAVE_ARM64_SVE_HEADER
++{
++    DWORD VectorLength;
++    DWORD VectorRegisterOffset;
++    DWORD PredicateRegisterOffset;
++    union
++    {
++        DWORD Flags;
++        struct
++        {
++            DWORD Sm : 1;
++            DWORD ReservedFlags : 31;
++        };
++    };
++    DWORD Reserved[4];
++} XSAVE_ARM64_SVE_HEADER, *PXSAVE_ARM64_SVE_HEADER;
++
++typedef struct _XSAVE_ARM64_SME_ZA_HEADER
++{
++    DWORD VectorLength;
++    union
++    {
++        DWORD Flags;
++        struct
++        {
++            DWORD Za : 1;
++            DWORD ReservedFlags : 31;
++        };
++    };
++    DWORD Reserved[6];
++} XSAVE_ARM64_SME_ZA_HEADER, *PXSAVE_ARM64_SME_ZA_HEADER;
++
++typedef struct _XSAVE_ARM64_SME_TPIDR2_HEADER
++{
++    DWORD Reserved[8];
++} XSAVE_ARM64_SME_TPIDR2_HEADER, *PXSAVE_ARM64_SME_TPIDR2_HEADER;
++
++typedef struct _XSAVE_ARM64_SME_ZT_HEADER
++{
++    DWORD RegisterCount;
++    DWORD Reserved[7];
++} XSAVE_ARM64_SME_ZT_HEADER, *PXSAVE_ARM64_SME_ZT_HEADER;
++
+ typedef struct DECLSPEC_ALIGN(16) _XSAVE_AREA
+ {
+     XSAVE_FORMAT LegacyState;
+@@ -2726,6 +2792,14 @@ static FORCEINLINE struct _TEB * WINAPI NtCurrentTeb(void)
  {
      return (struct _TEB *)__readfsdword( 0x18 );
  }
@@ -17213,6 +18889,18 @@ index 4b684fc..5730fcc 100644
  #elif (defined(__aarch64__) || defined(__arm64ec__)) && defined(__GNUC__)
  register struct _TEB *__wine_current_teb __asm__("x18");
  static FORCEINLINE struct _TEB * WINAPI NtCurrentTeb(void)
+diff --git a/include/winternl.h b/include/winternl.h
+index e8f25f9..94d044d 100644
+--- a/include/winternl.h
++++ b/include/winternl.h
+@@ -4452,6 +4452,7 @@ typedef struct _WOW64_CPU_AREA_INFO
+     WOW64_CPURESERVED *CpuReserved;
+     ULONG              ContextFlag;
+     USHORT             Machine;
++    void              *CpuAreaEnd;
+ } WOW64_CPU_AREA_INFO, *PWOW64_CPU_AREA_INFO;
+ 
+ typedef struct _WOW64INFO
 diff --git a/libs/vkd3d/include/vkd3d_shader.h b/libs/vkd3d/include/vkd3d_shader.h
 index dcfdd16..7276fe6 100644
 --- a/libs/vkd3d/include/vkd3d_shader.h
@@ -18984,7 +20672,7 @@ index f1491cb..7525ce6 100644
              gpu_address - resource->gpu_address, VK_WHOLE_SIZE, vk_buffer_view);
  }
 diff --git a/libs/vkd3d/libs/vkd3d/state.c b/libs/vkd3d/libs/vkd3d/state.c
-index 14f5250..a1e3a8b 100644
+index 14f5250..21aff40 100644
 --- a/libs/vkd3d/libs/vkd3d/state.c
 +++ b/libs/vkd3d/libs/vkd3d/state.c
 @@ -95,6 +95,8 @@ static void d3d12_root_signature_cleanup(struct d3d12_root_signature *root_signa
@@ -19445,7 +21133,7 @@ index 14f5250..a1e3a8b 100644
  
      if (FAILED(hr = vkd3d_private_store_init(&state->private_store)))
          goto fail;
-@@ -3758,6 +4002,336 @@ fail:
+@@ -3758,6 +4002,395 @@ fail:
      return hr;
  }
  
@@ -19490,6 +21178,9 @@ index 14f5250..a1e3a8b 100644
 +};
 +
 +static uint32_t pso_stats_precompiled, pso_stats_draw_compiles, pso_stats_miss[PSO_PRECOMPILE_COUNT];
++/* draws that waited for an async compile: count, total and longest wait (ms) */
++static uint32_t pso_stats_waits, pso_stats_wait_ms, pso_stats_wait_max_ms, pso_stats_long_waits;
++static uint32_t pso_stats_draw_ms;
 +
 +static void pso_stats_report(void)
 +{
@@ -19499,6 +21190,21 @@ index 14f5250..a1e3a8b 100644
 +                pso_stats_precompiled, pso_stats_draw_compiles, pso_stats_miss[PSO_PRECOMPILE_DYNAMIC_DSV],
 +                pso_stats_miss[PSO_PRECOMPILE_NO_HINT], pso_stats_miss[PSO_PRECOMPILE_DONE],
 +                pso_stats_miss[PSO_PRECOMPILE_OTHER]);
++}
++
++static void pso_stats_report_wait(uint32_t ms)
++{
++    if (pso_precompile_mode() != 2)
++        return;
++    vkd3d_atomic_increment_u32(&pso_stats_waits);
++    pso_stats_wait_ms += ms;
++    if (ms > pso_stats_wait_max_ms)
++        pso_stats_wait_max_ms = ms;
++    if (ms >= 16)
++        ++pso_stats_long_waits;
++    if (ms >= 100 || !(pso_stats_waits & 63))
++        ERR("Barrique PSO wait: %u ms now; %u draws waited, %u ms total, %u over 16 ms, longest %u ms.\n",
++                ms, pso_stats_waits, pso_stats_wait_ms, pso_stats_long_waits, pso_stats_wait_max_ms);
 +}
 +
 +/* called with pipeline_cache_mutex held */
@@ -19561,8 +21267,12 @@ index 14f5250..a1e3a8b 100644
 + * streams in. Pipelines known when the PSO is created compile on worker
 + * threads, several at a time, and a draw waits only for its own pipeline.
 + * (Skipping draws whose pipeline isn't ready hangs Hogwarts Legacy's loading.)
++ * VKD3D_BARRIQUE_PSO_STEAL=1 makes a draw whose pipeline is still queued take it
++ * off the queue and compile it itself (a new area queues hundreds of PSOs, and
++ * waiting behind them stalled draws for up to 0.9 s), but it hung Hogwarts
++ * Legacy's loading (a critical section held for over 60 s), so it is off.
 + * VKD3D_BARRIQUE_ASYNC_PSO=0 compiles synchronously;
-+ * VKD3D_BARRIQUE_ASYNC_PSO_THREADS sets the worker count (default 4). */
++ * VKD3D_BARRIQUE_ASYNC_PSO_THREADS sets the worker count (default 8). */
 +
 +#define VKD3D_PSO_ASYNC_MAX_THREADS 16
 +
@@ -19573,6 +21283,7 @@ index 14f5250..a1e3a8b 100644
 +    struct vkd3d_cond done_cond;
 +    struct list jobs;
 +    bool should_exit;
++    bool steal;                 /* a waiting draw compiles its queued pipeline itself */
 +    unsigned int thread_count, max_threads;
 +    union vkd3d_thread_handle threads[VKD3D_PSO_ASYNC_MAX_THREADS];
 +};
@@ -19586,6 +21297,7 @@ index 14f5250..a1e3a8b 100644
 +    D3D12_PRIMITIVE_TOPOLOGY topology;
 +    uint32_t strides[D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT];
 +    VkFormat dsv_format;
++    bool started;               /* taken off the queue by a worker or a waiting draw */
 +};
 +
 +void vkd3d_pso_async_init(struct d3d12_device *device)
@@ -19599,7 +21311,9 @@ index 14f5250..a1e3a8b 100644
 +        return;
 +    if (!(async = vkd3d_calloc(1, sizeof(*async))))
 +        return;
-+    async->max_threads = 4;
++    async->max_threads = 8;
++    env = getenv("VKD3D_BARRIQUE_PSO_STEAL");
++    async->steal = env && !strcmp(env, "1");
 +    if ((env = getenv("VKD3D_BARRIQUE_ASYNC_PSO_THREADS")) && atoi(env) > 0)
 +        async->max_threads = min(atoi(env), VKD3D_PSO_ASYNC_MAX_THREADS);
 +    vkd3d_mutex_init(&async->mutex);
@@ -19650,6 +21364,7 @@ index 14f5250..a1e3a8b 100644
 +        }
 +        job = LIST_ENTRY(list_head(&async->jobs), struct vkd3d_pso_async_job, entry);
 +        list_remove(&job->entry);
++        job->started = true;
 +        vkd3d_mutex_unlock(&async->mutex);
 +
 +        d3d12_pipeline_state_get_or_create_pipeline_internal(job->state, job->topology, job->strides,
@@ -19700,6 +21415,7 @@ index 14f5250..a1e3a8b 100644
 +    job->topology = topology;
 +    memcpy(job->strides, strides, sizeof(job->strides));
 +    job->dsv_format = dsv_format;
++    job->started = false;
 +    ID3D12PipelineState_AddRef(&state->ID3D12PipelineState_iface);
 +    list_add_tail(&async->jobs, &job->entry);
 +    list_add_tail(&state->u.graphics.pending_compiles, &job->pending_entry);
@@ -19715,15 +21431,46 @@ index 14f5250..a1e3a8b 100644
 +static bool pso_async_wait(struct d3d12_pipeline_state *state, const struct vkd3d_pipeline_key *key)
 +{
 +    struct vkd3d_pso_async *async = state->device->pso_async;
++    struct vkd3d_pso_async_job *job;
++    LARGE_INTEGER start, end, freq;
++    VkRenderPass vk_render_pass;
 +    bool was_pending = false;
 +
 +    vkd3d_mutex_lock(&async->mutex);
-+    while (pso_async_find_pending(state, key))
++    while ((job = pso_async_find_pending(state, key)))
 +    {
++        if (!was_pending)
++            QueryPerformanceCounter(&start);
 +        was_pending = true;
++        if (async->steal && !job->started)
++        {
++            /* still queued: compile it here rather than wait for the jobs ahead of it */
++            list_remove(&job->entry);
++            job->started = true;
++            vkd3d_mutex_unlock(&async->mutex);
++
++            d3d12_pipeline_state_get_or_create_pipeline_internal(job->state, job->topology, job->strides,
++                    job->dsv_format, &vk_render_pass, PSO_COMPILE_WORKER);
++
++            vkd3d_mutex_lock(&async->mutex);
++            list_remove(&job->pending_entry);
++            vkd3d_cond_broadcast(&async->done_cond);
++            vkd3d_mutex_unlock(&async->mutex);
++            /* the caller holds a reference to the state too */
++            ID3D12PipelineState_Release(&job->state->ID3D12PipelineState_iface);
++            vkd3d_free(job);
++            vkd3d_mutex_lock(&async->mutex);
++            continue;
++        }
 +        vkd3d_cond_wait(&async->done_cond, &async->mutex);
 +    }
 +    vkd3d_mutex_unlock(&async->mutex);
++    if (was_pending && pso_precompile_mode() == 2)
++    {
++        QueryPerformanceCounter(&end);
++        QueryPerformanceFrequency(&freq);
++        pso_stats_report_wait((uint32_t)((end.QuadPart - start.QuadPart) * 1000 / freq.QuadPart));
++    }
 +    return was_pending;
 +}
 +
@@ -19782,7 +21529,7 @@ index 14f5250..a1e3a8b 100644
  HRESULT d3d12_pipeline_state_create_graphics(struct d3d12_device *device,
          const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, struct d3d12_pipeline_state **state)
  {
-@@ -3776,6 +4350,8 @@ HRESULT d3d12_pipeline_state_create_graphics(struct d3d12_device *device,
+@@ -3776,6 +4409,8 @@ HRESULT d3d12_pipeline_state_create_graphics(struct d3d12_device *device,
          return hr;
      }
  
@@ -19791,7 +21538,7 @@ index 14f5250..a1e3a8b 100644
      TRACE("Created graphics pipeline state %p.\n", object);
  
      *state = object;
-@@ -3817,6 +4393,9 @@ HRESULT d3d12_pipeline_state_create(struct d3d12_device *device,
+@@ -3817,6 +4452,9 @@ HRESULT d3d12_pipeline_state_create(struct d3d12_device *device,
          return hr;
      }
  
@@ -19801,7 +21548,7 @@ index 14f5250..a1e3a8b 100644
      TRACE("Created pipeline state %p.\n", object);
  
      *state = object;
-@@ -3955,9 +4534,9 @@ static bool d3d12_pipeline_state_put_pipeline_to_cache(struct d3d12_pipeline_sta
+@@ -3955,9 +4593,9 @@ static bool d3d12_pipeline_state_put_pipeline_to_cache(struct d3d12_pipeline_sta
      return compiled_pipeline;
  }
  
@@ -19813,7 +21560,15 @@ index 14f5250..a1e3a8b 100644
  {
      VkVertexInputBindingDescription bindings[D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT];
      const struct vkd3d_vk_device_procs *vk_procs = &state->device->vk_procs;
-@@ -4006,6 +4585,9 @@ VkPipeline d3d12_pipeline_state_get_or_create_pipeline(struct d3d12_pipeline_sta
+@@ -3974,6 +4612,7 @@ VkPipeline d3d12_pipeline_state_get_or_create_pipeline(struct d3d12_pipeline_sta
+     VkPipeline vk_pipeline;
+     unsigned int i;
+     uint32_t mask;
++    LARGE_INTEGER compile_start = {0};
+     VkResult vr;
+     HRESULT hr;
+ 
+@@ -4006,6 +4645,9 @@ VkPipeline d3d12_pipeline_state_get_or_create_pipeline(struct d3d12_pipeline_sta
  
      VKD3D_ASSERT(d3d12_pipeline_state_is_graphics(state));
  
@@ -19823,7 +21578,7 @@ index 14f5250..a1e3a8b 100644
      memset(&pipeline_key, 0, sizeof(pipeline_key));
      pipeline_key.topology = topology;
  
-@@ -4035,11 +4617,31 @@ VkPipeline d3d12_pipeline_state_get_or_create_pipeline(struct d3d12_pipeline_sta
+@@ -4035,11 +4677,31 @@ VkPipeline d3d12_pipeline_state_get_or_create_pipeline(struct d3d12_pipeline_sta
          ++binding_count;
      }
  
@@ -19855,8 +21610,30 @@ index 14f5250..a1e3a8b 100644
      input_desc.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
      input_desc.pNext = NULL;
      input_desc.flags = 0;
-@@ -4125,11 +4727,26 @@ VkPipeline d3d12_pipeline_state_get_or_create_pipeline(struct d3d12_pipeline_sta
-             1, &pipeline_desc, NULL, &vk_pipeline))) < 0)
+@@ -4121,15 +4783,46 @@ VkPipeline d3d12_pipeline_state_get_or_create_pipeline(struct d3d12_pipeline_sta
+ 
+     *vk_render_pass = pipeline_desc.renderPass;
+ 
+-    if ((vr = VK_CALL(vkCreateGraphicsPipelines(device->vk_device, device->vk_pipeline_cache,
+-            1, &pipeline_desc, NULL, &vk_pipeline))) < 0)
++    if (mode == PSO_COMPILE_DRAW && pso_precompile_mode() == 2)
++        QueryPerformanceCounter(&compile_start);
++    vr = VK_CALL(vkCreateGraphicsPipelines(device->vk_device, device->vk_pipeline_cache,
++            1, &pipeline_desc, NULL, &vk_pipeline));
++    if (mode == PSO_COMPILE_DRAW && pso_precompile_mode() == 2)
++    {
++        LARGE_INTEGER end, freq;
++        uint32_t ms;
++
++        QueryPerformanceCounter(&end);
++        QueryPerformanceFrequency(&freq);
++        ms = (uint32_t)((end.QuadPart - compile_start.QuadPart) * 1000 / freq.QuadPart);
++        pso_stats_draw_ms += ms;
++        if (ms >= 16)
++            ERR("Barrique PSO: %p compiled at draw in %u ms (%u ms total at draw), precompile status %u.\n",
++                    state, ms, pso_stats_draw_ms, graphics->precompile_status);
++    }
++    if (vr < 0)
      {
          WARN("Failed to create Vulkan graphics pipeline, vr %d.\n", vr);
 +        /* Barrique: a pipeline Metal rejects fails the same way every time; don't
@@ -19882,7 +21659,7 @@ index 14f5250..a1e3a8b 100644
  
      /* Other thread compiled the pipeline before us. */
      VK_CALL(vkDestroyPipeline(device->vk_device, vk_pipeline, NULL));
-@@ -4139,6 +4756,14 @@ VkPipeline d3d12_pipeline_state_get_or_create_pipeline(struct d3d12_pipeline_sta
+@@ -4139,6 +4832,14 @@ VkPipeline d3d12_pipeline_state_get_or_create_pipeline(struct d3d12_pipeline_sta
      return vk_pipeline;
  }
  

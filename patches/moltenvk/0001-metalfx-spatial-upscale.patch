@@ -1,0 +1,237 @@
+MoltenVK: MetalFX spatial upscaling at present (MVK_BARRIQUE_UPSCALE=<factor>).
+
+The swapchain images become private textures at the size the app asked for;
+each present upscales them with a MetalFX spatial scaler into a CAMetalLayer
+drawable that many times larger. The Wine Mac driver sets the factor for apps
+that switch the display to a lower HiDPI mode (DisplayMode app option).
+
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKSwapchain.h
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKSwapchain.h
+@@ -125,8 +125,14 @@
+ 	void endPresentation(const MVKImagePresentInfo& presentInfo, uint64_t beginPresentTime, uint64_t actualPresentTime = 0);
+ 	void notifyPresentComplete(const MVKImagePresentInfo& presentInfo);
+ 	void forceUnpresentedImageCompletion();
++	void initUpscaler(const VkSwapchainCreateInfoKHR* pCreateInfo);
++	bool isUpscaling() { return _mtlFXScaler != nil; }
++	void encodeUpscale(id<MTLTexture> srcTexture, id<MTLTexture> dstTexture, id<MTLCommandBuffer> mtlCmdBuff);
+ 
+ 	MVKSurface* _surface = nullptr;
++	id _mtlFXScaler = nil;					// Barrique: MetalFX spatial scaler, see initUpscaler()
++	id<MTLTexture> _mtlFXOutputTexture = nil;
++	VkExtent2D _drawableExtent = {0, 0};
+     MVKWatermark* _licenseWatermark = nullptr;
+ 	MVKSmallVector<MVKPresentableSwapchainImage*, kMVKMaxSwapchainImageCount> _presentableImages;
+ 	MVKSmallVector<VkPresentModeKHR, 2> _compatiblePresentModes;
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKSwapchain.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKSwapchain.mm
+@@ -27,6 +27,8 @@
+ #include "MVKWatermarkShaderSource.h"
+ #include "mvk_datatypes.hpp"
+ #include <libkern/OSByteOrder.h>
++#include <dlfcn.h>
++#import <MetalFX/MetalFX.h>
+ 
+ #import "CAMetalLayer+MoltenVK.h"
+ #import "MVKBlockObserver.h"
+@@ -133,6 +135,11 @@
+ 	if (_isDeliberatelyScaled || isHeadless()) { return true; }
+ 
+ 	VkExtent2D surfExtent = _surface->getExtent();
++	if (isUpscaling()) {
++		// The drawable is the upscaled size; the app sees the layer's natural extent.
++		return (mvkVkExtent2DsAreEqual(surfExtent, _drawableExtent) &&
++				mvkVkExtent2DsAreEqual(_imageExtent, _surface->getNaturalExtent()));
++	}
+ 	return (mvkVkExtent2DsAreEqual(surfExtent, _imageExtent) &&
+ 			mvkVkExtent2DsAreEqual(surfExtent, _surface->getNaturalExtent()));
+ }
+@@ -437,6 +444,7 @@
+ 	uint32_t imgCnt = mvkClamp(pCreateInfo->minImageCount,
+ 							   mtlFeats.minSwapchainImageCount,
+ 							   mtlFeats.maxSwapchainImageCount);
++	initUpscaler(pCreateInfo);					// Before initCAMetalLayer()
+ 	initCAMetalLayer(pCreateInfo, pScalingInfo, imgCnt);
+     initSurfaceImages(pCreateInfo, imgCnt);		// After initCAMetalLayer()
+ }
+@@ -499,7 +507,7 @@
+ 	}
+ 
+ 	auto minMagFilter = getMVKConfig().swapchainMinMagFilterUseNearest ? kCAFilterNearest : kCAFilterLinear;
+-	mtlLayer.drawableSize = mvkCGSizeFromVkExtent2D(_imageExtent);
++	mtlLayer.drawableSize = mvkCGSizeFromVkExtent2D(isUpscaling() ? _drawableExtent : _imageExtent);
+ 	mtlLayer.device = getMTLDevice();
+ 	mtlLayer.pixelFormat = getPixelFormats()->getMTLPixelFormat(pCreateInfo->imageFormat);
+ 	mtlLayer.maximumDrawableCount = imgCnt;
+@@ -511,7 +519,8 @@
+ 																			  VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+ 																			  VK_IMAGE_USAGE_SAMPLED_BIT |
+ 																			  VK_IMAGE_USAGE_STORAGE_BIT)) &&
+-								!mvkAreAllFlagsEnabled(pCreateInfo->flags, VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR);
++								!mvkAreAllFlagsEnabled(pCreateInfo->flags, VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR) &&
++								!isUpscaling();
+ 
+ 	if (pCreateInfo->compositeAlpha != VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR) {
+ 		mtlLayer.opaque = pCreateInfo->compositeAlpha == VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+@@ -658,5 +667,86 @@
+ 
+ MVKSwapchain::~MVKSwapchain() {
+     if (_licenseWatermark) { _licenseWatermark->destroy(); }
++	[_mtlFXScaler release];
++	[_mtlFXOutputTexture release];
++}
++
++// Barrique: when MVK_BARRIQUE_UPSCALE is a factor above 1 (set by the Wine Mac driver for
++// apps that run the display in a lower-resolution mode), the swapchain images are private
++// textures at the size the app asked for, and each present upscales them with a MetalFX
++// spatial scaler into a CAMetalLayer drawable that many times larger. The app still sees
++// the layer's natural extent, so nothing changes for it, but the window shows a sharp
++// image at the screen's full pixel resolution instead of a bilinear stretch.
++// MetalFX is loaded at run time so MoltenVK keeps working, unscaled, where it is missing.
++void MVKSwapchain::initUpscaler(const VkSwapchainCreateInfoKHR* pCreateInfo) {
++	if (isHeadless() || getIsSurfaceLost()) { return; }
++
++	const char* env = getenv("MVK_BARRIQUE_UPSCALE");
++	double scale = env ? atof(env) : 0.0;
++	if (scale <= 1.01 || scale > 4.0) { return; }
++
++	static bool haveMetalFX = dlopen("/System/Library/Frameworks/MetalFX.framework/MetalFX", RTLD_LAZY) != nullptr;
++	Class descClass = haveMetalFX ? NSClassFromString(@"MTLFXSpatialScalerDescriptor") : nil;
++	if ( !descClass || ![descClass supportsDevice: getMTLDevice()] ) {
++		MVKLogWarn("MVK_BARRIQUE_UPSCALE: MetalFX spatial scaling is not available, presenting unscaled.");
++		return;
++	}
++
++	MTLPixelFormat mtlPixFmt = getPixelFormats()->getMTLPixelFormat(pCreateInfo->imageFormat);
++	_drawableExtent.width = (uint32_t)(_imageExtent.width * scale + 0.5);
++	_drawableExtent.height = (uint32_t)(_imageExtent.height * scale + 0.5);
++
++	@autoreleasepool {
++		MTLFXSpatialScalerDescriptor* desc = [[descClass alloc] init];
++		desc.inputWidth = _imageExtent.width;
++		desc.inputHeight = _imageExtent.height;
++		desc.outputWidth = _drawableExtent.width;
++		desc.outputHeight = _drawableExtent.height;
++		desc.colorTextureFormat = mtlPixFmt;
++		desc.outputTextureFormat = mtlPixFmt;
++		// sRGB formats are read back linear; plain UNORM holds gamma-encoded values.
++		bool isSRGB = (mtlPixFmt == MTLPixelFormatBGRA8Unorm_sRGB || mtlPixFmt == MTLPixelFormatRGBA8Unorm_sRGB);
++		desc.colorProcessingMode = isSRGB ? MTLFXSpatialScalerColorProcessingModeLinear
++										  : MTLFXSpatialScalerColorProcessingModePerceptual;
++		_mtlFXScaler = [desc newSpatialScalerWithDevice: getMTLDevice()];	// retained
++		[desc release];
++	}
++
++	if (_mtlFXScaler) {
++		MVKLogInfo("MVK_BARRIQUE_UPSCALE: MetalFX upscaling %u x %u to %u x %u.",
++				   _imageExtent.width, _imageExtent.height, _drawableExtent.width, _drawableExtent.height);
++	} else {
++		MVKLogWarn("MVK_BARRIQUE_UPSCALE: could not create a MetalFX scaler for format %d, presenting unscaled.", (int)mtlPixFmt);
++		_drawableExtent = {0, 0};
++	}
+ }
+ 
++void MVKSwapchain::encodeUpscale(id<MTLTexture> srcTexture, id<MTLTexture> dstTexture, id<MTLCommandBuffer> mtlCmdBuff) {
++	id<MTLFXSpatialScaler> scaler = _mtlFXScaler;
++
++	// Scale straight into the drawable when its texture allows it, otherwise through a private texture.
++	MTLTextureUsage outUsage = scaler.outputTextureUsage;
++	bool direct = (dstTexture.usage & outUsage) == outUsage && dstTexture.storageMode == MTLStorageModePrivate;
++	if ( !direct && !_mtlFXOutputTexture ) {
++		MTLTextureDescriptor* texDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat: dstTexture.pixelFormat
++																						  width: _drawableExtent.width
++																						 height: _drawableExtent.height
++																					  mipmapped: NO];
++		texDesc.usage = outUsage;
++		texDesc.storageMode = MTLStorageModePrivate;
++		_mtlFXOutputTexture = [getMTLDevice() newTextureWithDescriptor: texDesc];	// retained
++	}
++
++	scaler.colorTexture = srcTexture;
++	scaler.outputTexture = direct ? dstTexture : _mtlFXOutputTexture;
++	scaler.inputContentWidth = _imageExtent.width;
++	scaler.inputContentHeight = _imageExtent.height;
++	[scaler encodeToCommandBuffer: mtlCmdBuff];
++
++	if ( !direct ) {
++		id<MTLBlitCommandEncoder> blit = [mtlCmdBuff blitCommandEncoder];
++		[blit copyFromTexture: _mtlFXOutputTexture toTexture: dstTexture];
++		[blit endEncoding];
++	}
++}
++
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKImage.h
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKImage.h
+@@ -508,6 +508,7 @@
+ 
+ 	id<CAMetalDrawable> _mtlDrawable = nil;
+ 	id<MTLTexture> _mtlTextureHeadless = nil;
++	id<MTLTexture> _mtlTextureUpscaleSrc = nil;	// Barrique: rendered at image size, upscaled into the drawable
+ 	MVKSwapchainImageAvailability _availability;
+ 	MVKSmallVector<MVKSwapchainSignaler, 1> _availabilitySignalers;
+ 	MVKSwapchainSignaler _preSignaler = {};
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKImage.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKImage.mm
+@@ -25,6 +25,7 @@
+ #include "MVKFoundation.h"
+ #include "MVKOSExtensions.h"
+ #include "MVKCodec.h"
++#import <MetalFX/MetalFX.h>
+ 
+ #import "MTLSamplerDescriptor+MoltenVK.h"
+ #import "CAMetalLayer+MoltenVK.h"
+@@ -1632,7 +1633,9 @@
+ 
+ // If not headless, retrieve the MTLTexture directly from the CAMetalDrawable.
+ id<MTLTexture> MVKPresentableSwapchainImage::getMTLTexture(uint8_t planeIndex) {
+-	return _mtlTextureHeadless ? _mtlTextureHeadless : getCAMetalDrawable().texture;
++	if (_mtlTextureHeadless) { return _mtlTextureHeadless; }
++	if (_mtlTextureUpscaleSrc) { return _mtlTextureUpscaleSrc; }
++	return getCAMetalDrawable().texture;
+ }
+ 
+ // Present the drawable and make myself available only once the command buffer has completed.
+@@ -1640,6 +1643,12 @@
+ VkResult MVKPresentableSwapchainImage::presentCAMetalDrawable(id<MTLCommandBuffer> mtlCmdBuff,
+ 															  MVKImagePresentInfo presentInfo) {
+ 	_swapchain->renderWatermark(getMTLTexture(0), mtlCmdBuff);
++
++	// Barrique: the app rendered into a private texture; upscale it into a fresh drawable.
++	if (_mtlTextureUpscaleSrc) {
++		id<CAMetalDrawable> dstDrwbl = getCAMetalDrawable();
++		if (dstDrwbl) { _swapchain->encodeUpscale(_mtlTextureUpscaleSrc, dstDrwbl.texture, mtlCmdBuff); }
++	}
+ 
+ 	// According to Apple, it is more performant to call MTLDrawable present from within a
+ 	// MTLCommandBuffer scheduled-handler than it is to call MTLCommandBuffer presentDrawable:.
+@@ -1802,6 +1811,22 @@
+ 
+ 			_mtlTextureHeadless = [[getMTLDevice() newTextureWithDescriptor: mtlTexDesc] retain];	// retained
+ 		}
++	} else if (swapchain->isUpscaling()) {
++		@autoreleasepool {
++			MTLTextureDescriptor* mtlTexDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat: getMTLPixelFormat()
++																								  width: pCreateInfo->extent.width
++																								 height: pCreateInfo->extent.height
++																							  mipmapped: NO];
++			id<MTLFXSpatialScaler> scaler = swapchain->_mtlFXScaler;
++			mtlTexDesc.usage = (MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite |
++								scaler.colorTextureUsage);
++			if (mvkIsAnyFlagEnabled(pCreateInfo->flags, VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT)) {
++				mtlTexDesc.usage |= MTLTextureUsagePixelFormatView;
++			}
++			mtlTexDesc.storageMode = MTLStorageModePrivate;
++
++			_mtlTextureUpscaleSrc = [getMTLDevice() newTextureWithDescriptor: mtlTexDesc];	// retained
++		}
+ 	}
+ }
+ 
+@@ -1810,6 +1835,8 @@
+ 	releaseMetalDrawable();
+ 	[_mtlTextureHeadless release];
+ 	_mtlTextureHeadless = nil;
++	[_mtlTextureUpscaleSrc release];
++	_mtlTextureUpscaleSrc = nil;
+ 	MVKSwapchainImage::destroy();
+ }
+ 
