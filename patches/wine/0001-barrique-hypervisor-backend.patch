@@ -3235,10 +3235,10 @@ index d99a9a1..c4cdc49 100644
          {
 diff --git a/dlls/ntdll/unix/hvf.c b/dlls/ntdll/unix/hvf.c
 new file mode 100644
-index 0000000..83addde
+index 0000000..f718a48
 --- /dev/null
 +++ b/dlls/ntdll/unix/hvf.c
-@@ -0,0 +1,1785 @@
+@@ -0,0 +1,1798 @@
 +/*
 + * Run Windows ARM64 code in a Hypervisor.framework VM on macOS
 + *
@@ -4425,6 +4425,7 @@ index 0000000..83addde
 + * names ("-" is an unnamed thread); the sample's top byte is the 1-based index in
 + * the list (0 when there is no list) */
 +static const char *prof_threads;
++static BOOL prof_lr;  /* BARRIQUE_HVF_PROFILE_LR=1: also record the caller */
 +static __thread int prof_tag = -1;
 +
 +static int prof_thread_tag(void)
@@ -4452,6 +4453,7 @@ index 0000000..83addde
 +
 +    if (!dir || !*dir) return;
 +    prof_threads = getenv( "BARRIQUE_HVF_PROFILE_THREADS" );
++    prof_lr = getenv( "BARRIQUE_HVF_PROFILE_LR" ) && atoi( getenv( "BARRIQUE_HVF_PROFILE_LR" ) );
 +    snprintf( path, sizeof(path), "%s/hvfprof-%d.bin", dir, (int)getpid() );
 +    if ((fd = open( path, O_WRONLY | O_CREAT | O_TRUNC, 0644 )) == -1) return;
 +    if (!(prof_pcs = calloc( PROF_SIZE, sizeof(*prof_pcs) ))) return;
@@ -4909,9 +4911,20 @@ index 0000000..83addde
 +            InterlockedIncrement( &stat_kind[0] );
 +            if (prof_pcs && prof_thread_tag())
 +            {
-+                uint64_t pc;
++                uint64_t pc, lr;
 +                hv_vcpu_get_reg( v->vcpu, HV_REG_PC, &pc );
-+                prof_pcs[(InterlockedIncrement( &prof_count ) - 1) % PROF_SIZE] = pc | (uint64_t)prof_tag << 56;
++                if (prof_lr)
++                {
++                    /* 8 entries: the PC, the LR (top byte 0xff), the thread id (0xfd)
++                     * and 5 zero entries (0xfe) kept for the format */
++                    LONG i = InterlockedExchangeAdd( &prof_count, 8 ), k;
++                    hv_vcpu_get_reg( v->vcpu, HV_REG_LR, &lr );
++                    prof_pcs[i % PROF_SIZE] = pc | (uint64_t)prof_tag << 56;
++                    prof_pcs[(i + 1) % PROF_SIZE] = (lr & 0x00ffffffffffffffULL) | 0xffULL << 56;
++                    prof_pcs[(i + 2) % PROF_SIZE] = (uint64_t)GetCurrentThreadId() | 0xfdULL << 56;
++                    for (k = 3; k < 8; k++) prof_pcs[(i + k) % PROF_SIZE] = 0xfeULL << 56;
++                }
++                else prof_pcs[(InterlockedIncrement( &prof_count ) - 1) % PROF_SIZE] = pc | (uint64_t)prof_tag << 56;
 +            }
 +            continue;
 +        case HV_EXIT_REASON_VTIMER_ACTIVATED:
@@ -18946,6 +18959,27 @@ index e8f25f9..94d044d 100644
  } WOW64_CPU_AREA_INFO, *PWOW64_CPU_AREA_INFO;
  
  typedef struct _WOW64INFO
+diff --git a/libs/vkd3d/include/private/vkd3d_common.h b/libs/vkd3d/include/private/vkd3d_common.h
+index f9f754a..3a96857 100644
+--- a/libs/vkd3d/include/private/vkd3d_common.h
++++ b/libs/vkd3d/include/private/vkd3d_common.h
+@@ -200,9 +200,14 @@ const char *debugstr_w(const WCHAR *wstr, size_t wchar_size);
+             vkd3d_dbg_next_time = true; \
+             VKD3D_DBG_PRINTF_##cls
+ 
++/* Barrique: test the class before evaluating the arguments; debug_cpu_handle()
++ * and friends format strings, and TRACE() sits in per-call paths such as
++ * CopyDescriptorsSimple (12% of Hogwarts Legacy's RHI thread guest time). */
+ #define VKD3D_DBG_PRINTF(...) \
+-            vkd3d_debug_channel_printf(vkd3d_dbg_channel, VKD3D_DEBUG_ENV_NAME, \
+-                    vkd3d_dbg_class, __FUNCTION__, __VA_ARGS__); \
++            if (vkd3d_debug_channel_get_flags(vkd3d_dbg_channel, VKD3D_DEBUG_ENV_NAME) \
++                    & (1u << vkd3d_dbg_class)) \
++                vkd3d_debug_channel_printf(vkd3d_dbg_channel, VKD3D_DEBUG_ENV_NAME, \
++                        vkd3d_dbg_class, __FUNCTION__, __VA_ARGS__); \
+         } while (0)
+ 
+ #define VKD3D_DBG_PRINTF_TRACE(...) VKD3D_DBG_PRINTF(__VA_ARGS__)
 diff --git a/libs/vkd3d/include/vkd3d_shader.h b/libs/vkd3d/include/vkd3d_shader.h
 index dcfdd16..7276fe6 100644
 --- a/libs/vkd3d/include/vkd3d_shader.h
