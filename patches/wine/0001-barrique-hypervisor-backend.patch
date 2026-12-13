@@ -258,10 +258,10 @@ index 50632fa6..72b01ec7 100644
          ERR_(winediag)("Failed to load Vulkan library.\n");
 diff --git a/dlls/d3d12/metal.c b/dlls/d3d12/metal.c
 new file mode 100644
-index 00000000..7a7345fe
+index 00000000..eaf71c56
 --- /dev/null
 +++ b/dlls/d3d12/metal.c
-@@ -0,0 +1,6587 @@
+@@ -0,0 +1,6662 @@
 +/*
 + * Barrique: Direct3D 12 on Metal, PE side
 + *
@@ -310,7 +310,8 @@ index 00000000..7a7345fe
 +{
 +    PROF_FLUSH_ARGS = unix_mtl_funcs_count, PROF_CREATE_SRV, PROF_CREATE_UAV, PROF_CREATE_CBV, PROF_CREATE_SAMPLER,
 +    PROF_COPY_DESCRIPTORS, PROF_COPY_DESCRIPTORS_SIMPLE, PROF_DRAW, PROF_DISPATCH, PROF_BARRIER, PROF_SET_TABLE,
-+    PROF_SET_PSO, PROF_RESET, PROF_CLOSE, PROF_MAP, PROF_FENCE_POLL, PROF_FENCE_POLL_BEHIND, PROF_EXECUTE, PROF_COUNT
++    PROF_SET_PSO, PROF_RESET, PROF_CLOSE, PROF_MAP, PROF_FENCE_POLL, PROF_FENCE_POLL_BEHIND, PROF_EXECUTE,
++    PROF_CREATE_GRAPHICS_PSO, PROF_CREATE_COMPUTE_PSO, PROF_CREATE_PSO, PROF_TRANSLATE_SHADER, PROF_COUNT
 +};
 +static const char * const prof_names[PROF_COUNT] =
 +{
@@ -321,7 +322,8 @@ index 00000000..7a7345fe
 +    "flush_arguments", "CreateSRV", "CreateUAV", "CreateCBV", "CreateSampler", "CopyDescriptors",
 +    "CopyDescriptorsSimple", "Draw", "Dispatch", "ResourceBarrier", "SetRootDescriptorTable", "SetPipelineState",
 +    "list Reset", "list Close", "Map", "GetCompletedValue", "GetCompletedValue behind the event",
-+    "ExecuteCommandLists",
++    "ExecuteCommandLists", "CreateGraphicsPipelineState", "CreateComputePipelineState", "CreatePipelineState",
++    "DXBC to MSL",
 +};
 +static LONG64 prof_calls[PROF_COUNT], prof_ticks[PROF_COUNT];
 +static int prof_enabled = -1;
@@ -375,6 +377,36 @@ index 00000000..7a7345fe
 +    ++frames;
 +    QueryPerformanceCounter(&now);
 +    QueryPerformanceFrequency(&freq);
++    {
++        /* hitches: a frame over 80 ms prints what the Direct3D 12 calls took in it */
++        static LONG64 prev_frame, prev_calls[PROF_COUNT], prev_ticks[PROF_COUNT];
++        LONG64 d_ticks[PROF_COUNT], d_calls[PROF_COUNT];
++
++        for (i = 0; i < PROF_COUNT; ++i)
++        {
++            d_calls[i] = prof_calls[i] - prev_calls[i];
++            d_ticks[i] = prof_ticks[i] - prev_ticks[i];
++            prev_calls[i] = prof_calls[i];
++            prev_ticks[i] = prof_ticks[i];
++        }
++        if (prev_frame && now.QuadPart - prev_frame > freq.QuadPart * 8 / 100)
++        {
++            int k, best;
++
++            len = sprintf(line, "d3d12-metal pe: hitch %.0f ms:", (now.QuadPart - prev_frame) * 1000.0 / freq.QuadPart);
++            for (k = 0; k < 6; ++k)
++            {
++                for (best = -1, i = 0; i < PROF_COUNT; ++i)
++                    if (d_ticks[i] > 0 && (best < 0 || d_ticks[i] > d_ticks[best])) best = i;
++                if (best < 0 || d_ticks[best] * 1000 < freq.QuadPart) break;
++                len += sprintf(line + len, " %s %lld calls %.1f ms;", prof_names[best], d_calls[best],
++                        d_ticks[best] * 1000.0 / freq.QuadPart);
++                d_ticks[best] = 0;
++            }
++            MESSAGE("%s\n", line);
++        }
++        prev_frame = now.QuadPart;
++    }
 +    if (!last) last = now.QuadPart;
 +    if (now.QuadPart - last < freq.QuadPart * 5) return;
 +    len = sprintf(line, "d3d12-metal pe: %.1f fps;", frames * (double)freq.QuadPart / (now.QuadPart - last));
@@ -1730,7 +1762,11 @@ index 00000000..7a7345fe
 +        options[info.option_count++].value = vs_layer_output;
 +    }
 +
-+    ret = vkd3d_shader_compile(&info, &out, &messages);
++    {
++        LONG64 start = prof_now();
++        ret = vkd3d_shader_compile(&info, &out, &messages);
++        prof_add(PROF_TRANSLATE_SHADER, start);
++    }
 +    if (ret < 0)
 +    {
 +        ERR("Failed to translate shader %08x to MSL, ret %d: %s\n", shader_hash(bytecode), ret,
@@ -4603,13 +4639,39 @@ index 00000000..7a7345fe
 +    return hr;
 +}
 +
++static HRESULT STDMETHODCALLTYPE device_CreateGraphicsPipelineState_(ID3D12Device5 *iface,
++        const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, REFIID riid, void **out);
++
 +static HRESULT STDMETHODCALLTYPE device_CreateGraphicsPipelineState(ID3D12Device5 *iface,
++        const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, REFIID riid, void **out)
++{
++    LONG64 start = prof_now();
++    HRESULT hr = device_CreateGraphicsPipelineState_(iface, desc, riid, out);
++
++    prof_add(PROF_CREATE_GRAPHICS_PSO, start);
++    return hr;
++}
++
++static HRESULT STDMETHODCALLTYPE device_CreateGraphicsPipelineState_(ID3D12Device5 *iface,
 +        const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, REFIID riid, void **out)
 +{
 +    return create_graphics_pipeline(device_impl(iface), desc, riid, out);
 +}
 +
++static HRESULT STDMETHODCALLTYPE device_CreateComputePipelineState_(ID3D12Device5 *iface,
++        const D3D12_COMPUTE_PIPELINE_STATE_DESC *desc, REFIID riid, void **out);
++
 +static HRESULT STDMETHODCALLTYPE device_CreateComputePipelineState(ID3D12Device5 *iface,
++        const D3D12_COMPUTE_PIPELINE_STATE_DESC *desc, REFIID riid, void **out)
++{
++    LONG64 start = prof_now();
++    HRESULT hr = device_CreateComputePipelineState_(iface, desc, riid, out);
++
++    prof_add(PROF_CREATE_COMPUTE_PSO, start);
++    return hr;
++}
++
++static HRESULT STDMETHODCALLTYPE device_CreateComputePipelineState_(ID3D12Device5 *iface,
 +        const D3D12_COMPUTE_PIPELINE_STATE_DESC *desc, REFIID riid, void **out)
 +{
 +    return create_compute_pipeline(device_impl(iface), desc, riid, out);
@@ -5835,7 +5897,20 @@ index 00000000..7a7345fe
 +
 +/* pipeline state streams: subobjects are a type followed by the struct, each
 + * aligned to a pointer */
++static HRESULT STDMETHODCALLTYPE device_CreatePipelineState_(ID3D12Device5 *iface,
++        const D3D12_PIPELINE_STATE_STREAM_DESC *desc, REFIID riid, void **out);
++
 +static HRESULT STDMETHODCALLTYPE device_CreatePipelineState(ID3D12Device5 *iface,
++        const D3D12_PIPELINE_STATE_STREAM_DESC *desc, REFIID riid, void **out)
++{
++    LONG64 start = prof_now();
++    HRESULT hr = device_CreatePipelineState_(iface, desc, riid, out);
++
++    prof_add(PROF_CREATE_PSO, start);
++    return hr;
++}
++
++static HRESULT STDMETHODCALLTYPE device_CreatePipelineState_(ID3D12Device5 *iface,
 +        const D3D12_PIPELINE_STATE_STREAM_DESC *desc, REFIID riid, void **out)
 +{
 +    static const D3D12_DEPTH_STENCILOP_DESC default_stencil_op = {D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP,
@@ -7423,10 +7498,10 @@ index 00000000..ee348b13
 +#endif
 diff --git a/dlls/d3d12/metal_cocoa.m b/dlls/d3d12/metal_cocoa.m
 new file mode 100644
-index 00000000..7c59fc80
+index 00000000..42c74ebd
 --- /dev/null
 +++ b/dlls/d3d12/metal_cocoa.m
-@@ -0,0 +1,2473 @@
+@@ -0,0 +1,2576 @@
 +/*
 + * Barrique: Direct3D 12 on Metal, Unix side
 + *
@@ -7448,6 +7523,8 @@ index 00000000..7c59fc80
 +#import <Metal/Metal.h>
 +#import <QuartzCore/CAMetalLayer.h>
 +#include <mach/mach_time.h>
++#include <mach/mach.h>
++#include <pthread.h>
 +#include <dlfcn.h>
 +#include <pthread.h>
 +#include <stdio.h>
@@ -8070,6 +8147,22 @@ index 00000000..7c59fc80
 +    return 0;
 +}
 +
++/* BARRIQUE_FPS=1: pipelines that take over 20 ms, split between compiling
++ * MSL and making the pipeline state */
++static __thread double pso_library_time;
++
++static void pso_report(UINT32 hash, const char *kind, double start)
++{
++    static int enabled = -1;
++    double total = CACurrentMediaTime() - start;
++
++    if (enabled < 0) enabled = getenv("BARRIQUE_FPS") && *getenv("BARRIQUE_FPS") == '1';
++    if (enabled && total > 0.02)
++        fprintf(stderr, "d3d12-metal: %s pipeline %08x took %.1f ms, %.1f ms compiling MSL\n", kind, hash,
++                total * 1000, pso_library_time * 1000);
++    pso_library_time = 0;
++}
++
 +static id<MTLFunction> compile_function(const char *source, char *error, size_t error_size)
 +{
 +    id<MTLLibrary> library;
@@ -8084,7 +8177,11 @@ index 00000000..7c59fc80
 +         * identical vertex math across pipelines (depth pre-pass + EQUAL) */
 +        options.preserveInvariance = YES;
 +    }
-+    library = [device newLibraryWithSource:[NSString stringWithUTF8String:source] options:options error:&err];
++    {
++        double start = CACurrentMediaTime();
++        library = [device newLibraryWithSource:[NSString stringWithUTF8String:source] options:options error:&err];
++        pso_library_time += CACurrentMediaTime() - start;
++    }
 +    if (!library)
 +    {
 +        snprintf(error, error_size, "%s", [[err localizedDescription] UTF8String]);
@@ -8101,6 +8198,8 @@ index 00000000..7c59fc80
 +    BarriqueComputePipeline *pipeline;
 +    id<MTLFunction> function;
 +    NSError *err = nil;
++
++    double start = CACurrentMediaTime();
 +
 +    @autoreleasepool
 +    {
@@ -8129,6 +8228,7 @@ index 00000000..7c59fc80
 +                    (unsigned long)desc.maxTotalThreadsPerThreadgroup);
 +        params->pipeline = handle(pipeline);
 +    }
++    pso_report(params->hash, "compute", start);
 +    return 0;
 +}
 +
@@ -8142,6 +8242,7 @@ index 00000000..7c59fc80
 +    MTLPixelFormat depth_format;
 +    NSError *err = nil;
 +    unsigned int i;
++    double start = CACurrentMediaTime();
 +
 +    @autoreleasepool
 +    {
@@ -8247,6 +8348,7 @@ index 00000000..7c59fc80
 +        pipeline->slope_bias = params->slope_scaled_depth_bias;
 +        params->pipeline = handle(pipeline);
 +    }
++    pso_report(params->hash, "render", start);
 +    return 0;
 +}
 +
@@ -9201,11 +9303,81 @@ index 00000000..7c59fc80
 +    pthread_mutex_unlock(&stats_lock);
 +}
 +
++/* BARRIQUE_FPS=1: on a frame over 80 ms, the threads that used the most CPU
++ * time since the previous frame */
++struct hitch_thread { uint64_t id; double cpu; };
++
++static void hitch_threads(double now)
++{
++    static struct hitch_thread table[2048];
++    static unsigned int count;
++    static double last;
++    struct { double cpu; uint64_t id; thread_act_t port; } top[6] = {{0}};
++    thread_act_array_t threads;
++    mach_msg_type_number_t n, i;
++    unsigned int j, k;
++    BOOL hitch = last && now - last > 0.08;
++
++    if (task_threads(mach_task_self(), &threads, &n) != KERN_SUCCESS) return;
++    for (i = 0; i < n; ++i)
++    {
++        thread_basic_info_data_t basic;
++        thread_identifier_info_data_t ident;
++        mach_msg_type_number_t size = THREAD_BASIC_INFO_COUNT, size2 = THREAD_IDENTIFIER_INFO_COUNT;
++        double cpu, delta;
++
++        if (thread_info(threads[i], THREAD_BASIC_INFO, (thread_info_t)&basic, &size) != KERN_SUCCESS
++                || thread_info(threads[i], THREAD_IDENTIFIER_INFO, (thread_info_t)&ident, &size2) != KERN_SUCCESS)
++            continue;
++        cpu = basic.user_time.seconds + basic.user_time.microseconds / 1e6
++                + basic.system_time.seconds + basic.system_time.microseconds / 1e6;
++        for (j = 0; j < count; ++j) if (table[j].id == ident.thread_id) break;
++        if (j == count)
++        {
++            if (count == sizeof(table) / sizeof(*table)) continue;
++            table[count].id = ident.thread_id;
++            table[count++].cpu = cpu;
++            continue;
++        }
++        delta = cpu - table[j].cpu;
++        table[j].cpu = cpu;
++        if (!hitch) continue;
++        for (k = 0; k < 6; ++k)
++            if (delta > top[k].cpu)
++            {
++                memmove(&top[k + 1], &top[k], (5 - k) * sizeof(*top));
++                top[k].cpu = delta;
++                top[k].id = ident.thread_id;
++                top[k].port = threads[i];
++                break;
++            }
++    }
++    if (hitch)
++    {
++        char line[1024];
++        int len = snprintf(line, sizeof(line), "d3d12-metal: hitch %.0f ms, CPU by thread:", (now - last) * 1000);
++
++        for (k = 0; k < 6 && top[k].cpu > 0.005; ++k)
++        {
++            char name[64] = "";
++            pthread_t pt = pthread_from_mach_thread_np(top[k].port);
++
++            if (pt) pthread_getname_np(pt, name, sizeof(name));
++            len += snprintf(line + len, sizeof(line) - len, " %s %.0f ms;", name[0] ? name : "?", top[k].cpu * 1000);
++        }
++        fprintf(stderr, "%s\n", line);
++    }
++    for (i = 0; i < n; ++i) mach_port_deallocate(mach_task_self(), threads[i]);
++    vm_deallocate(mach_task_self(), (vm_address_t)threads, n * sizeof(*threads));
++    last = now;
++}
++
 +static void stats_frame(double drawable_wait)
 +{
 +    double now = CACurrentMediaTime(), elapsed;
 +
 +    pthread_mutex_lock(&stats_lock);
++    hitch_threads(now);
 +    if (!stats_start) stats_start = now;
 +    ++stats_frames;
 +    stats_drawable_wait += drawable_wait;
@@ -9277,7 +9449,13 @@ index 00000000..7c59fc80
 +        {
 +            static int reported;
 +
-+            if (stats_enabled()) stats_gpu(cb);
++            if (stats_enabled())
++            {
++                stats_gpu(cb);
++                if (cb.GPUEndTime - cb.GPUStartTime > 0.05)
++                    fprintf(stderr, "d3d12-metal: slow command buffer, %.0f ms on the GPU (%.0f ms after commit)\n",
++                            (cb.GPUEndTime - cb.GPUStartTime) * 1000, (cb.GPUEndTime - cb.kernelStartTime) * 1000);
++            }
 +
 +            if (cb.status == MTLCommandBufferStatusError && reported++ < 20)
 +            {
