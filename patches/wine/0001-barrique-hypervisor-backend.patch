@@ -7497,10 +7497,10 @@ index 00000000..ee348b13
 +#endif
 diff --git a/dlls/d3d12/metal_cocoa.m b/dlls/d3d12/metal_cocoa.m
 new file mode 100644
-index 00000000..7f17a444
+index 00000000..e0085b7f
 --- /dev/null
 +++ b/dlls/d3d12/metal_cocoa.m
-@@ -0,0 +1,2680 @@
+@@ -0,0 +1,2754 @@
 +/*
 + * Barrique: Direct3D 12 on Metal, Unix side
 + *
@@ -7788,12 +7788,16 @@ index 00000000..7f17a444
 +    id<MTLComputePipelineState> state;
 +    MTLSize threads;
 +    UINT32 hash;
++    dispatch_group_t compiling;  /* set while it compiles in the background */
++    double created;
++    char error[256];
 +}
 +@end
 +
 +@implementation BarriqueComputePipeline
 +- (void)dealloc
 +{
++    if (compiling) dispatch_release(compiling);
 +    [state release];
 +    [super dealloc];
 +}
@@ -8197,44 +8201,114 @@ index 00000000..7f17a444
 +    return [[library newFunctionWithName:@"shader_entry"] autorelease];
 +}
 +
-+int mtl_create_compute_pipeline(void *args)
++/* Compute pipelines compile in the background too, but a dispatch can't be
++ * skipped like a draw (its output would be missing): command buffers wait for
++ * the pipeline when they set it, so only the time between CreatePipelineState
++ * and the first submission that uses it is won. */
++static id<MTLComputePipelineState> compile_compute_pipeline(const char *source, MTLSize threads,
++        char *error, size_t error_size)
 +{
-+    struct mtl_create_compute_pipeline_params *params = args;
 +    MTLComputePipelineDescriptor *desc;
-+    BarriqueComputePipeline *pipeline;
++    id<MTLComputePipelineState> state;
 +    id<MTLFunction> function;
 +    NSError *err = nil;
 +
++    if (!(function = compile_function(source, error, error_size))) return nil;
++    /* D3D allows 1024 threads per group whatever the register usage: tell
++     * the compiler the size, or large shaders get a smaller maximum and
++     * Metal silently drops their dispatches */
++    desc = [[MTLComputePipelineDescriptor new] autorelease];
++    desc.computeFunction = function;
++    desc.maxTotalThreadsPerThreadgroup = threads.width * threads.height * threads.depth;
++    if (!(state = [device newComputePipelineStateWithDescriptor:desc options:MTLPipelineOptionNone
++            reflection:nil error:&err]))
++    {
++        snprintf(error, error_size, "%s", [[err localizedDescription] UTF8String]);
++        return nil;
++    }
++    if (state.maxTotalThreadsPerThreadgroup < desc.maxTotalThreadsPerThreadgroup)
++        fprintf(stderr, "d3d12-metal: compute pipeline allows %lu threads per group, %lu needed\n",
++                (unsigned long)state.maxTotalThreadsPerThreadgroup,
++                (unsigned long)desc.maxTotalThreadsPerThreadgroup);
++    return state;
++}
++
++static BarriqueComputePipeline *compute_pipeline_wait(BarriqueComputePipeline *p)
++{
++    double start;
++
++    if (!p || !p->compiling || __atomic_load_n((void **)&p->state, __ATOMIC_ACQUIRE)) return p;
++    start = CACurrentMediaTime();
++    dispatch_group_wait(p->compiling, DISPATCH_TIME_FOREVER);
++    if (getenv("BARRIQUE_FPS") && CACurrentMediaTime() - start > 0.002)
++        fprintf(stderr, "d3d12-metal: waited %.0f ms for compute pipeline %08x, created %.0f ms before\n",
++                (CACurrentMediaTime() - start) * 1000, p->hash, (start - p->created) * 1000);
++    /* it failed: its dispatches are skipped */
++    return __atomic_load_n((void **)&p->state, __ATOMIC_ACQUIRE) ? p : nil;
++}
++
++int mtl_create_compute_pipeline(void *args)
++{
++    struct mtl_create_compute_pipeline_params *params = args;
++    BarriqueComputePipeline *pipeline;
 +    double start = CACurrentMediaTime();
++    static int wait_ms = -1;
++    char *source;
++
++    if (wait_ms < 0)
++    {
++        const char *env = getenv("BARRIQUE_D3D12_PSO_WAIT");
++        wait_ms = env ? atoi(env) : 10;
++    }
 +
 +    @autoreleasepool
 +    {
-+        if (!(function = compile_function(params->source, params->error, sizeof(params->error)))) return 1;
 +        pipeline = [[BarriqueComputePipeline alloc] init];
 +        pipeline->hash = params->hash;
++        pipeline->created = start;
 +        pipeline->threads = MTLSizeMake(MAX(1, params->threads[0]), MAX(1, params->threads[1]),
 +                MAX(1, params->threads[2]));
-+        /* D3D allows 1024 threads per group whatever the register usage: tell
-+         * the compiler the size, or large shaders get a smaller maximum and
-+         * Metal silently drops their dispatches */
-+        desc = [[MTLComputePipelineDescriptor new] autorelease];
-+        desc.computeFunction = function;
-+        desc.maxTotalThreadsPerThreadgroup = pipeline->threads.width * pipeline->threads.height
-+                * pipeline->threads.depth;
-+        if (!(pipeline->state = [device newComputePipelineStateWithDescriptor:desc options:MTLPipelineOptionNone
-+                reflection:nil error:&err]))
++        if (!wait_ms || !(source = strdup(params->source)))
 +        {
-+            snprintf(params->error, sizeof(params->error), "%s", [[err localizedDescription] UTF8String]);
-+            [pipeline release];
-+            return 1;
++            if (!(pipeline->state = compile_compute_pipeline(params->source, pipeline->threads,
++                    params->error, sizeof(params->error))))
++            {
++                [pipeline release];
++                return 1;
++            }
 +        }
-+        if (pipeline->state.maxTotalThreadsPerThreadgroup < desc.maxTotalThreadsPerThreadgroup)
-+            fprintf(stderr, "d3d12-metal: compute pipeline allows %lu threads per group, %lu needed\n",
-+                    (unsigned long)pipeline->state.maxTotalThreadsPerThreadgroup,
-+                    (unsigned long)desc.maxTotalThreadsPerThreadgroup);
++        else
++        {
++            dispatch_group_t group = dispatch_group_create();
++            UINT32 hash = pipeline->hash;
++
++            pipeline->compiling = group;
++            dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
++                @autoreleasepool
++                {
++                    id<MTLComputePipelineState> state = compile_compute_pipeline(source, pipeline->threads,
++                            pipeline->error, sizeof(pipeline->error));
++
++                    if (state) __atomic_store_n((void **)&pipeline->state, (void *)state, __ATOMIC_RELEASE);
++                    else if (CACurrentMediaTime() - start > wait_ms / 1000.0)
++                        fprintf(stderr, "d3d12-metal: compute pipeline %08x failed in the background: %s\n",
++                                hash, pipeline->error);
++                    if (getenv("BARRIQUE_FPS") && CACurrentMediaTime() - start > 0.02)
++                        fprintf(stderr, "d3d12-metal: compute pipeline %08x compiled in the background in %.0f ms\n",
++                                hash, (CACurrentMediaTime() - start) * 1000);
++                    free(source);
++                }
++            });
++            if (!dispatch_group_wait(group, dispatch_time(DISPATCH_TIME_NOW, wait_ms * NSEC_PER_MSEC))
++                    && !pipeline->state)
++            {
++                snprintf(params->error, sizeof(params->error), "%s", pipeline->error);
++                [pipeline release];
++                return 1;
++            }
++        }
 +        params->pipeline = handle(pipeline);
 +    }
-+    pso_report(params->hash, "compute", start);
 +    return 0;
 +}
 +
@@ -9135,7 +9209,7 @@ index 00000000..7f17a444
 +            }
 +
 +            case MTL_OP_SET_COMPUTE_PIPELINE:
-+                s->compute_pipeline = OBJ(((const struct mtl_cmd_handle *)cmd)->handle);
++                s->compute_pipeline = compute_pipeline_wait(OBJ(((const struct mtl_cmd_handle *)cmd)->handle));
 +                s->compute_dirty |= DIRTY_PIPELINE;
 +                break;
 +
