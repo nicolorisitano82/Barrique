@@ -258,10 +258,10 @@ index 50632fa6..72b01ec7 100644
          ERR_(winediag)("Failed to load Vulkan library.\n");
 diff --git a/dlls/d3d12/metal.c b/dlls/d3d12/metal.c
 new file mode 100644
-index 00000000..eaf71c56
+index 00000000..3c582bef
 --- /dev/null
 +++ b/dlls/d3d12/metal.c
-@@ -0,0 +1,6662 @@
+@@ -0,0 +1,6661 @@
 +/*
 + * Barrique: Direct3D 12 on Metal, PE side
 + *
@@ -445,7 +445,6 @@ index 00000000..eaf71c56
 +static BOOL WINAPI metal_init_once(INIT_ONCE *once, void *param, void **context)
 +{
 +    struct mtl_init_params params = {0};
-+
 +    if (__wine_init_unix_call() || MTL_CALL(mtl_init, &params))
 +    {
 +        ERR("Metal is not available.\n");
@@ -7498,10 +7497,10 @@ index 00000000..ee348b13
 +#endif
 diff --git a/dlls/d3d12/metal_cocoa.m b/dlls/d3d12/metal_cocoa.m
 new file mode 100644
-index 00000000..42c74ebd
+index 00000000..7f17a444
 --- /dev/null
 +++ b/dlls/d3d12/metal_cocoa.m
-@@ -0,0 +1,2576 @@
+@@ -0,0 +1,2680 @@
 +/*
 + * Barrique: Direct3D 12 on Metal, Unix side
 + *
@@ -8169,17 +8168,24 @@ index 00000000..42c74ebd
 +    NSError *err = nil;
 +
 +    static MTLCompileOptions *options;
++    static dispatch_once_t once;
 +
-+    if (!options)
-+    {
++    /* render pipelines compile on several threads at once */
++    dispatch_once(&once, ^{
 +        options = [MTLCompileOptions new];
 +        /* honour [[invariant]] positions: D3D guarantees identical depth for
 +         * identical vertex math across pipelines (depth pre-pass + EQUAL) */
 +        options.preserveInvariance = YES;
-+    }
++    });
 +    {
 +        double start = CACurrentMediaTime();
-+        library = [device newLibraryWithSource:[NSString stringWithUTF8String:source] options:options error:&err];
++        NSString *text = [NSString stringWithUTF8String:source];
++
++        /* test only: a different salt makes every shader new to the Metal shader
++         * cache, to measure first-time compiles */
++        if (getenv("BARRIQUE_D3D12_MSL_SALT"))
++            text = [NSString stringWithFormat:@"// %s\n%@", getenv("BARRIQUE_D3D12_MSL_SALT"), text];
++        library = [device newLibraryWithSource:text options:options error:&err];
 +        pso_library_time += CACurrentMediaTime() - start;
 +    }
 +    if (!library)
@@ -8232,6 +8238,109 @@ index 00000000..42c74ebd
 +    return 0;
 +}
 +
++/* A render pipeline the Metal compiler hasn't seen before takes 40-150 ms, and
++ * games create them when an effect first shows up: a visible stall. Compile in
++ * the background and wait at most BARRIQUE_D3D12_PSO_WAIT ms (10 by default, 0
++ * to always wait); a pipeline still compiling after that is returned without
++ * its state, and draws that use it are skipped until it is ready, so a new
++ * effect shows up a few frames late instead of freezing the game. Compute
++ * pipelines stay synchronous: a skipped dispatch would leave data unwritten. */
++struct pso_job
++{
++    dispatch_semaphore_t done;
++    int refs, background;
++    char error[256];
++};
++
++static volatile int skipped_draws;
++
++static void pso_job_release(struct pso_job *job)
++{
++    if (__atomic_sub_fetch(&job->refs, 1, __ATOMIC_ACQ_REL)) return;
++    dispatch_release(job->done);
++    free(job);
++}
++
++/* returns a retained state */
++static id<MTLRenderPipelineState> compile_render_pipeline(MTLRenderPipelineDescriptor *desc, const char *vs,
++        const char *ps, char *error, size_t error_size)
++{
++    NSError *err = nil;
++    id<MTLRenderPipelineState> state;
++
++    if (!(desc.vertexFunction = compile_function(vs, error, error_size))) return nil;
++    if (ps && !(desc.fragmentFunction = compile_function(ps, error, error_size))) return nil;
++    if (!(state = [device newRenderPipelineStateWithDescriptor:desc error:&err]))
++        snprintf(error, error_size, "%s", [[err localizedDescription] UTF8String]);
++    return state;
++}
++
++static BOOL start_render_pipeline(BarriquePipeline *pipeline, MTLRenderPipelineDescriptor *desc,
++        const char *vs_source, const char *ps_source, char *error, size_t error_size)
++{
++    static int wait_ms = -1;
++    struct pso_job *job;
++    double start = CACurrentMediaTime();
++    UINT32 hash = pipeline->hash;
++    char *vs, *ps = NULL;
++    BOOL ready;
++
++    if (wait_ms < 0)
++    {
++        const char *env = getenv("BARRIQUE_D3D12_PSO_WAIT");
++        wait_ms = env ? atoi(env) : 10;
++    }
++    if (!wait_ms)
++        return !!(pipeline->state = compile_render_pipeline(desc, vs_source, ps_source, error, error_size));
++
++    /* the sources live in the caller's parameters */
++    if (!(job = calloc(1, sizeof(*job))) || !(vs = strdup(vs_source)) || (ps_source && !(ps = strdup(ps_source))))
++    {
++        free(job);
++        return !!(pipeline->state = compile_render_pipeline(desc, vs_source, ps_source, error, error_size));
++    }
++    job->done = dispatch_semaphore_create(0);
++    job->refs = 2;
++    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
++        @autoreleasepool
++        {
++            id<MTLRenderPipelineState> state = compile_render_pipeline(desc, vs, ps, job->error, sizeof(job->error));
++
++            /* "new" returned it retained */
++            if (state) __atomic_store_n((void **)&pipeline->state, (void *)state, __ATOMIC_RELEASE);
++            if (__atomic_load_n(&job->background, __ATOMIC_ACQUIRE) && getenv("BARRIQUE_FPS"))
++            {
++                if (state) fprintf(stderr, "d3d12-metal: render pipeline %08x compiled in the background in %.0f ms, "
++                        "%d draws skipped so far\n", hash, (CACurrentMediaTime() - start) * 1000, (int)skipped_draws);
++                else fprintf(stderr, "d3d12-metal: render pipeline %08x failed in the background: %s\n", hash,
++                        job->error);
++            }
++            free(vs);
++            free(ps);
++            dispatch_semaphore_signal(job->done);
++            pso_job_release(job);
++        }
++    });
++    if (dispatch_semaphore_wait(job->done, dispatch_time(DISPATCH_TIME_NOW, wait_ms * NSEC_PER_MSEC)))
++    {
++        __atomic_store_n(&job->background, 1, __ATOMIC_RELEASE);
++        pso_job_release(job);
++        return TRUE;
++    }
++    ready = !!pipeline->state;
++    if (!ready) snprintf(error, error_size, "%s", job->error);
++    pso_job_release(job);
++    return ready;
++}
++
++static inline BOOL pipeline_ready(BarriquePipeline *p)
++{
++    if (!p) return FALSE;
++    if (__atomic_load_n((void **)&p->state, __ATOMIC_ACQUIRE)) return TRUE;
++    __atomic_add_fetch(&skipped_draws, 1, __ATOMIC_RELAXED);
++    return FALSE;
++}
++
 +int mtl_create_render_pipeline(void *args)
 +{
 +    struct mtl_create_render_pipeline_params *params = args;
@@ -8240,18 +8349,12 @@ index 00000000..42c74ebd
 +    MTLVertexDescriptor *vertex;
 +    BarriquePipeline *pipeline;
 +    MTLPixelFormat depth_format;
-+    NSError *err = nil;
 +    unsigned int i;
 +    double start = CACurrentMediaTime();
 +
 +    @autoreleasepool
 +    {
 +        desc = [[MTLRenderPipelineDescriptor new] autorelease];
-+        if (!(desc.vertexFunction = compile_function(params->vs_source, params->error, sizeof(params->error))))
-+            return 1;
-+        if (params->ps_source && !(desc.fragmentFunction = compile_function(params->ps_source,
-+                params->error, sizeof(params->error))))
-+            return 1;
 +
 +        vertex = [MTLVertexDescriptor vertexDescriptor];
 +        for (i = 0; i < params->attribute_count; ++i)
@@ -8306,9 +8409,9 @@ index 00000000..42c74ebd
 +
 +        pipeline = [[BarriquePipeline alloc] init];
 +        pipeline->hash = params->hash;
-+        if (!(pipeline->state = [device newRenderPipelineStateWithDescriptor:desc error:&err]))
++        if (!start_render_pipeline(pipeline, desc, params->vs_source, params->ps_source,
++                params->error, sizeof(params->error)))
 +        {
-+            snprintf(params->error, sizeof(params->error), "%s", [[err localizedDescription] UTF8String]);
 +            [pipeline release];
 +            return 1;
 +        }
@@ -9147,7 +9250,7 @@ index 00000000..42c74ebd
 +            {
 +                const struct mtl_cmd_draw *c = (const void *)cmd;
 +
-+                if (!s->render || !s->pipeline) break;
++                if (!s->render || !pipeline_ready(s->pipeline)) break;
 +                flush_render_state(s);
 +                ++s->draws;
 +                [s->render drawPrimitives:primitive_type(c->primitive) vertexStart:c->start_vertex
@@ -9159,7 +9262,7 @@ index 00000000..42c74ebd
 +            {
 +                const struct mtl_cmd_draw_indexed *c = (const void *)cmd;
 +
-+                if (!s->render || !s->pipeline || !c->index_buffer) break;
++                if (!s->render || !pipeline_ready(s->pipeline) || !c->index_buffer) break;
 +                flush_render_state(s);
 +                ++s->draws;
 +                [s->render drawIndexedPrimitives:primitive_type(c->primitive) indexCount:c->index_count
@@ -9881,7 +9984,7 @@ index 00000000..42c74ebd
 +            s->compute_dirty |= DIRTY_ARGS;
 +            return;
 +        }
-+        if (!s->render || !s->pipeline) return;
++        if (!s->render || !pipeline_ready(s->pipeline)) return;
 +        flush_render_state(s);
 +        for (i = 0; i < c->max_count; ++i)
 +        {
@@ -9919,7 +10022,7 @@ index 00000000..42c74ebd
 +                    threadsPerThreadgroup:s->compute_pipeline->threads];
 +        return;
 +    }
-+    if (!s->render || !s->pipeline) return;
++    if (!s->render || !pipeline_ready(s->pipeline)) return;
 +    flush_render_state(s);
 +    for (i = 0; i < c->max_count; ++i)
 +    {
