@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Barrique — Windows programs on Apple Silicon, without Rosetta</title>
+<meta name="description" content="Barrique is Wine for Apple Silicon Macs: Windows code runs in a Hypervisor.framework VM and x86 code is translated by FEX. No Rosetta.">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<style>
+  :root {
+    --wine: #8A1F3A; --wine-dark: #2E0612; --wine-mid: #5A1024; --rose: #C2425F;
+    --cream: #F6EEE6; --ink: #1E1A1C; --muted: #6B5F64; --line: #E4D7CF; --card: #FFFFFF;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 17px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; color: var(--ink); background: var(--cream); }
+  a { color: var(--wine); }
+  .wrap { max-width: 980px; margin: 0 auto; padding: 0 24px; }
+  header.hero { color: #fff; background: radial-gradient(ellipse at 50% 30%, rgba(194,66,95,.45), transparent 60%), linear-gradient(180deg, var(--wine) 0%, var(--wine-mid) 55%, var(--wine-dark) 100%); padding: 72px 0 80px; text-align: center; }
+  .hero img { width: 128px; height: 128px; border-radius: 28px; box-shadow: 0 12px 40px rgba(0,0,0,.35); }
+  .hero h1 { font-size: 56px; margin: 20px 0 4px; letter-spacing: -1px; }
+  .hero p.tag { font-size: 22px; margin: 0 auto; max-width: 640px; opacity: .92; }
+  .badge { display: inline-block; margin-top: 18px; padding: 3px 12px; border: 1px solid rgba(255,255,255,.5); border-radius: 999px; font-size: 14px; letter-spacing: .5px; text-transform: uppercase; }
+  .cta { margin-top: 30px; display: flex; gap: 14px; justify-content: center; flex-wrap: wrap; }
+  .btn { display: inline-block; padding: 12px 22px; border-radius: 10px; font-weight: 600; text-decoration: none; }
+  .btn.primary { background: #fff; color: var(--wine-mid); }
+  .btn.ghost { color: #fff; border: 1px solid rgba(255,255,255,.6); }
+  section { padding: 56px 0; border-bottom: 1px solid var(--line); }
+  h2 { font-size: 30px; margin: 0 0 18px; color: var(--wine-mid); }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(270px, 1fr)); gap: 18px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 20px 22px; }
+  .card h3 { margin: 0 0 6px; font-size: 18px; }
+  .card p { margin: 0; color: var(--muted); font-size: 16px; }
+  table { width: 100%; border-collapse: collapse; background: var(--card); border: 1px solid var(--line); border-radius: 14px; overflow: hidden; font-size: 15px; }
+  th, td { text-align: left; padding: 10px 14px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { background: #F1E5DC; }
+  tr:last-child td { border-bottom: 0; }
+  .note { color: var(--muted); font-size: 15px; }
+  pre { background: var(--wine-dark); color: #F6E9EC; padding: 14px 16px; border-radius: 10px; overflow-x: auto; font-size: 14px; }
+  ol li { margin-bottom: 8px; }
+  .arch { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: center; margin: 8px 0 4px; }
+  .arch span { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 8px 14px; font-weight: 600; font-size: 15px; }
+  .arch b { color: var(--rose); }
+  footer { padding: 36px 0 60px; color: var(--muted); font-size: 14px; }
+  @media (max-width: 600px) { .hero h1 { font-size: 42px; } .hero p.tag { font-size: 19px; } }
+</style>
+</head>
+<body>
+
+<header class="hero">
+  <div class="wrap">
+    <img src="icon.svg" alt="Barrique icon">
+    <h1>Barrique</h1>
+    <p class="tag">Windows programs on Apple Silicon Macs — native, in a hardware VM, without Rosetta.</p>
+    <span class="badge">Alpha</span>
+    <div class="cta">
+      <a class="btn primary" href="https://github.com/nicolorisitano82/Barrique/releases">Download</a>
+      <a class="btn ghost" href="https://github.com/nicolorisitano82/Barrique">Source on GitHub</a>
+    </div>
+  </div>
+</header>
+
+<section>
+  <div class="wrap">
+    <h2>How it works</h2>
+    <p>Barrique is <a href="https://www.winehq.org">Wine</a> for Apple Silicon. Wine's host side is a native arm64 macOS program; Windows code runs inside a Hypervisor.framework VM with 4K pages, memory below 4 GB and hardware TSO. x86 code is translated by <a href="https://github.com/FEX-Emu/FEX">FEX</a>; ARM64 Windows programs run as they are.</p>
+    <div class="arch">
+      <span>Windows program</span><b>→</b><span>FEX (x86-64 via ARM64EC, x86 via WoW64)</span><b>→</b><span>Hypervisor.framework VM</span><b>→</b><span>Wine on macOS arm64</span>
+    </div>
+  </div>
+</section>
+
+<section>
+  <div class="wrap">
+    <h2>Why Barrique</h2>
+    <div class="grid">
+      <div class="card"><h3>No Rosetta</h3><p>x86 Windows programs are translated by FEX, an open-source translator Barrique ships and maintains.</p></div>
+      <div class="card"><h3>ARM64 runs directly</h3><p>Firefox and other programs with ARM64 builds run their own code, as on Windows on Arm.</p></div>
+      <div class="card"><h3>Windows' memory model in hardware</h3><p>4K pages, a 32-bit address space below 4 GB and x86 memory ordering (TSO), with no software emulation of these details.</p></div>
+      <div class="card"><h3>Graphics on Metal</h3><p>Direct3D 10/11 through DXMT, Vulkan through MoltenVK, Direct3D 12 through vkd3d, OpenGL and Direct3D 9 through wined3d.</p></div>
+      <div class="card"><h3>Real programs</h3><p>Steam and games (Muck, Portal, Tomb Raider), Firefox and Chrome with their sandboxes on, .NET programs, installers, USB devices.</p></div>
+      <div class="card"><h3>One self-contained app</h3><p>Barrique.app holds Wine, FEX, DXMT, MoltenVK, GStreamer/FFmpeg and fonts. No Homebrew, no Xcode; all data in one folder.</p></div>
+    </div>
+  </div>
+</section>
+
+<section>
+  <div class="wrap">
+    <h2>Performance</h2>
+    <p class="note">Apple M3 Max, macOS 27, Barrique 0.1.0-alpha.3. Alpha numbers: expect them to move.</p>
+    <table>
+      <tr><th>What</th><th>Result</th></tr>
+      <tr><td>Firefox ARM64, WebGL (hardware, DXMT)</td><td>120 fps, Chromium sandbox on</td></tr>
+      <tr><td>Tomb Raider (2013, 32-bit x86, D3D9), built-in benchmark, medium</td><td>35 fps average at 3024×1964 (CPU-bound)</td></tr>
+      <tr><td>Direct3D 11 (DXMT) stress test</td><td>~600 fps ARM64, ~596 fps x86-64</td></tr>
+      <tr><td>OpenTTD, 50,000 ticks without a window</td><td>4.4 s ARM64, 5.3 s x86-64, 5.5–5.9 s 32-bit x86</td></tr>
+      <tr><td>Program start (<code>hello</code>), warm / cold</td><td>0.04–0.08 s / ~0.5 s</td></tr>
+      <tr><td>A trivial Windows system call</td><td>1.18 µs ARM64, 1.40 µs x86, 1.68 µs x86-64</td></tr>
+      <tr><td>Mutex, semaphore, event wait (msync)</td><td>3.6–4 µs instead of 26–32 µs</td></tr>
+      <tr><td>Wine conformance tests (ntdll, kernel32, ARM64 and x86)</td><td>99.994% of ~17.7 million checks pass</td></tr>
+    </table>
+    <p class="note">Still slow: leaving the VM costs about 1 µs per system call; x86 code new to FEX stutters the first time it runs (translations are cached on disk); Direct3D 9 and OpenGL go through Apple's limited OpenGL.</p>
+  </div>
+</section>
+
+<section>
+  <div class="wrap">
+    <h2>Install</h2>
+    <p>Requirements: a Mac with Apple Silicon (M1 or later), macOS 26 or later, about 2 GB of disk space.</p>
+    <ol>
+      <li>Download the zip from the <a href="https://github.com/nicolorisitano82/Barrique/releases">releases page</a>, check it against <code>SHA256SUMS</code>, unzip, and move <code>Barrique.app</code> to <code>/Applications</code>.</li>
+      <li>Barrique is signed ad hoc, not notarized, so macOS will refuse to open it. Allow it once, only for a copy you downloaded from the releases page:
+        <pre>xattr -dr com.apple.quarantine /Applications/Barrique.app</pre></li>
+      <li>Open Barrique.app. The first start creates the Windows environment, which takes a minute.</li>
+      <li>Open a <code>.exe</code>, <code>.msi</code>, <code>.bat</code> or <code>.lnk</code> with Barrique (right click › Open With), or from Terminal:
+        <pre>/Applications/Barrique.app/Contents/MacOS/barrique program.exe</pre></li>
+    </ol>
+    <p class="note">Windows files and settings live in <code>~/Library/Application Support/Barrique</code>; deleting that folder resets everything. More in <a href="https://github.com/nicolorisitano82/Barrique/blob/develop/docs/README-alpha.txt">README-alpha.txt</a>.</p>
+  </div>
+</section>
+
+<section>
+  <div class="wrap">
+    <h2>Status</h2>
+    <p>Barrique is an <strong>alpha</strong>: expect crashes and missing features. See the <a href="https://github.com/nicolorisitano82/Barrique/blob/develop/ROADMAP.md">roadmap</a> (in Italian) for what works, what is being fixed and what comes next, and <a href="https://github.com/nicolorisitano82/Barrique/issues">issues</a> to report problems.</p>
+  </div>
+</section>
+
+<footer>
+  <div class="wrap">
+    Barrique is open source under the LGPL 2.1 or later. Wine changes are under Wine's license; FEX changes under FEX's license (MIT).
+    Third-party software and licenses: <a href="https://github.com/nicolorisitano82/Barrique/blob/develop/NOTICE.md">NOTICE.md</a>.
+    Barrique is not affiliated with Apple, Microsoft, the Wine project or the FEX project.
+  </div>
+</footer>
+
+</body>
+</html>
