@@ -30,6 +30,13 @@ The diff against upstream is also kept as `../patches/fex/0001-barrique-wow64-lo
   `DiskCacheMaxFileSize` limit was only set when the file was memory-mapped, which
   the Windows builds never do, so the cache grew without bound (13 GB for one game).
   It is now read on open and updated after every store.
+- `FEXCore/Source/Interface/Config/Config.json.in`: `DiskCacheMaxFileSize` is 4 GB
+  instead of 1 GB: one large game (Hogwarts Legacy) alone needs about 1.2 GB.
+- `FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp`: the buffer of
+  translated code starts at 128 MB and grows to 1 GB (upstream: 16 MB to 128 MB).
+  Hogwarts Legacy filled 128 MB again and again, and every clear made the game
+  thread reload its code from the disk cache. Total hitch time in a fixed run
+  went from 24.7 s to 21.9 s (two runs each).
 
 ## Not for upstream
 

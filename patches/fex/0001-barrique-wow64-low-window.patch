@@ -1,5 +1,114 @@
+diff --git a/FEXCore/Source/Interface/Config/Config.json.in b/FEXCore/Source/Interface/Config/Config.json.in
+--- a/FEXCore/Source/Interface/Config/Config.json.in
++++ b/FEXCore/Source/Interface/Config/Config.json.in
+@@ -243,10 +243,10 @@
+       },
+       "DiskCacheMaxFileSize": {
+         "Type": "uint64",
+-        "Default": "1073741824",
++        "Default": "4294967296",
+         "AffectsCodeGen": "false",
+         "Desc": [
+-          "Size limit on the main cache file - index not included. Default 1G"
++          "Size limit on the main cache file - index not included. Default 4G"
+         ]
+       },
+       "DiskCachePruneStaleEntries": {
+diff --git a/FEXCore/Source/Interface/Core/DiskCache.cpp b/FEXCore/Source/Interface/Core/DiskCache.cpp
+--- a/FEXCore/Source/Interface/Core/DiskCache.cpp
++++ b/FEXCore/Source/Interface/Core/DiskCache.cpp
+@@ -178,8 +178,10 @@ namespace DiskCache {
+     File::File::FileHandleType CacheFileHandle = CacheFOZ.GetHandle();
+     if (FileMapper && CacheFileHandle != (File::File::FileHandleType)-1) {
+       CacheFileMapping = reinterpret_cast<uint8_t*>(FileMapper(CacheFileHandle, ReadOnly ? CacheFOZ.Size() : BIG_MAPPING_SIZE));
+-      CacheFileSize = CacheFOZ.Size();
+     }
++    // Barrique: the size limit (DiskCacheMaxFileSize) needs the size even without a
++    // file mapping (the Windows builds have no FileMapper): it never stopped growing.
++    CacheFileSize = CacheFOZ.Size();
+ 
+     this->ReadOnly = ReadOnly;
+     return true;
+@@ -319,10 +321,8 @@ namespace DiskCache {
+     CacheFOZ.Unlock();
+     IndexFOZ.Unlock();
+ 
+-    // publish new file size for memory-mapped reads
+-    if (CacheFileMapping) {
+-      CacheFileSize = BlobOffset + Blob.size();
+-    }
++    // publish new file size for memory-mapped reads and the size limit
++    CacheFileSize = BlobOffset + Blob.size();
+ 
+     return true;
+   }
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -1247,6 +1247,24 @@ void OpDispatchBuilder::MOVSegOp(OpcodeArgs, bool ToSeg) {
+   // The loads here also load the selector, NOT the base
+ 
+   if (ToSeg) {
++    // Barrique: fail before loading the source. A decode failure ends the block before
++    // this instruction, so it is decoded again from fresh bytes, but any IR already
++    // emitted for it stays in the block: the load ran on bytes an earlier instruction
++    // of the same block had just rewritten (Hogwarts Legacy's anti-tamper decrypts the
++    // instruction after an xor this way) and faulted on a garbage address.
++    if (Is64BitMode) {
++      switch (Op->Dest.Data.GPR.GPR) {
++      case FEXCore::X86State::REG_RBP: // GS
++      case FEXCore::X86State::REG_R13: // GS
++      case FEXCore::X86State::REG_RSP: // FS
++      case FEXCore::X86State::REG_R12: // FS
++        LogMan::Msg::EFmt("We don't support modifying FS/GS selector in 64bit mode!");
++        DecodeFailure = true;
++        return;
++      default: break;
++      }
++    }
++
+     Ref Src = LoadSourceGPR_WithOpSize(Op, Op->Src[0], OpSize::i16Bit, Op->Flags);
+ 
+     switch (Op->Dest.Data.GPR.GPR) {
+diff --git a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+--- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
++++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+@@ -12,9 +12,12 @@
+ #endif
+ 
+ namespace FEXCore::CPU {
+-static constexpr size_t INITIAL_CODE_SIZE = 1024 * 1024 * 16;
+-// We don't want to move above 128MB atm because that means we will have to encode longer jumps
+-static constexpr size_t MAX_CODE_SIZE = 1024 * 1024 * 128;
++// Barrique: large games (Hogwarts Legacy translates well over 128MB of x86 code) filled a
++// 128MB buffer every few seconds; every clear threw away all translations and the game
++// thread then spent seconds reloading them from the disk cache. Block links that end up
++// out of direct branch range already go through the indirect thunk path in ExitFunctionLink.
++static constexpr size_t INITIAL_CODE_SIZE = 1024 * 1024 * 128;
++static constexpr size_t MAX_CODE_SIZE = 1024 * 1024 * 1024;
+ 
+ CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed)
+   : AllocatedSize(Size) {
+diff --git a/Source/Windows/ARM64EC/Module.S b/Source/Windows/ARM64EC/Module.S
+--- a/Source/Windows/ARM64EC/Module.S
++++ b/Source/Windows/ARM64EC/Module.S
+@@ -56,9 +56,14 @@ BeginSimulation:
+ .global ExitFunctionEC
+ ExitFunctionEC:
+   // Clear any the AFP NEP and AH bits in FPCR as native code won't expect their behaviour.
++  // Barrique: only when set, writing FPCR stalls the pipeline and this runs on every
++  // call from x86 code into an ARM64EC function
+   mrs x17, fpcr
+-  and x17, x17, #~6 // NEP + AH
++  tst x17, #6 // NEP + AH
++  b.eq 1f
++  and x17, x17, #~6
+   msr fpcr, x17
++1:
+   ldr x17, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo
+   strb wzr, [x17, #0x0] // ChpeV2CpuAreaInfo->InSimulation
+   ldr x17, [x17, #0x20] // ChpeV2CpuAreaInfo->SuspendDoorbell
 diff --git a/Source/Windows/Common/CPUFeatures.cpp b/Source/Windows/Common/CPUFeatures.cpp
-index 6b89ac1..f580118 100644
 --- a/Source/Windows/Common/CPUFeatures.cpp
 +++ b/Source/Windows/Common/CPUFeatures.cpp
 @@ -6,6 +6,7 @@
@@ -23,7 +132,6 @@ index 6b89ac1..f580118 100644
  
  bool CPUFeatures::IsFeaturePresent(uint32_t Feature) {
 diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
-index 155403d..2f6f7a0 100644
 --- a/Source/Windows/Common/InvalidationTracker.cpp
 +++ b/Source/Windows/Common/InvalidationTracker.cpp
 @@ -11,9 +11,11 @@
@@ -111,8 +219,26 @@ index 155403d..2f6f7a0 100644
      SectionSize += Info.RegionSize;
    }
  
+@@ -203,6 +230,18 @@ void InvalidationTracker::InvalidateAlignedInterval(uint64_t Address, uint64_t S
+   const auto AlignedBase = Address & FEXCore::Utils::FEX_PAGE_MASK;
+   const auto AlignedSize = std::max(Size, (Address - AlignedBase + Size + FEXCore::Utils::FEX_PAGE_SIZE - 1) & FEXCore::Utils::FEX_PAGE_MASK);
+ 
++  // Barrique: guest code only runs from intervals tracked as executable (with DEP
++  // disabled, readable ones are tracked too), so freeing memory that never was
++  // can't drop translated code. Skipping it avoids taking the code invalidation
++  // lock and walking every thread's lookup cache on each free: games free data
++  // constantly while loading (~28% of FEX's time in Hogwarts Legacy zone loads).
++  if (Free && Address) {
++    std::shared_lock Lock(IntervalsLock);
++    if (!XIntervals.Intersect({AlignedBase, AlignedBase + AlignedSize})) {
++      return;
++    }
++  }
++
+   InvalidateIntervalInternal(AlignedBase, AlignedSize);
+ 
+   if (Free) {
 diff --git a/Source/Windows/Common/InvalidationTracker.h b/Source/Windows/Common/InvalidationTracker.h
-index d2a80bc..053ca16 100644
 --- a/Source/Windows/Common/InvalidationTracker.h
 +++ b/Source/Windows/Common/InvalidationTracker.h
 @@ -22,7 +22,10 @@ namespace FEX::Windows {
@@ -139,7 +265,6 @@ index d2a80bc..053ca16 100644
    void DetectMonoBackpatcherBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC);
    void DisableSMCDetection();
 diff --git a/Source/Windows/Common/TSOHandlerConfig.h b/Source/Windows/Common/TSOHandlerConfig.h
-index f63478d..dffa797 100644
 --- a/Source/Windows/Common/TSOHandlerConfig.h
 +++ b/Source/Windows/Common/TSOHandlerConfig.h
 @@ -17,7 +17,7 @@ public:
@@ -166,7 +291,6 @@ index f63478d..dffa797 100644
    FEX_CONFIG_OPT(HalfBarrierTSOEnabled, HALFBARRIERTSOENABLED);
    FEX_CONFIG_OPT(StrictInProcessSplitLocks, STRICTINPROCESSSPLITLOCKS);
 diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
-index b998af8..37d80e7 100644
 --- a/Source/Windows/WOW64/Module.cpp
 +++ b/Source/Windows/WOW64/Module.cpp
 @@ -169,6 +169,22 @@ uint64_t GetWowTEB(void* TEB) {

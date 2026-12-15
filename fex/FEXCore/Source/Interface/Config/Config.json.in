@@ -243,10 +243,10 @@
       },
       "DiskCacheMaxFileSize": {
         "Type": "uint64",
-        "Default": "1073741824",
+        "Default": "4294967296",
         "AffectsCodeGen": "false",
         "Desc": [
-          "Size limit on the main cache file - index not included. Default 1G"
+          "Size limit on the main cache file - index not included. Default 4G"
         ]
       },
       "DiskCachePruneStaleEntries": {
