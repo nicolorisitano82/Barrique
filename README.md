@@ -24,7 +24,9 @@ and what comes next.
   Windows code expects, so there is no emulation of these details in software.
 - **Modern graphics on Metal:**
   - Direct3D 10/11 on Metal through DXMT;
-  - Vulkan through MoltenVK, Direct3D 12 through vkd3d;
+  - Direct3D 12 on Barrique's own Metal backend (experimental) or through vkd3d,
+    chosen per game with `barrique --d3d12 metal|vkd3d Game.exe`;
+  - Vulkan through MoltenVK;
   - OpenGL and Direct3D 9 through Wine's wined3d.
 - **Real programs, not only demos:**
   - Steam (login, library, downloads) and games: Muck (Direct3D 11), Portal and

@@ -191,15 +191,16 @@ index 9a025415..96f8d19e 100644
  
  VER_FILEDESCRIPTION_STR = "Wine CryptoAPI Library"
 diff --git a/dlls/d3d12/Makefile.in b/dlls/d3d12/Makefile.in
-index 84b1cbea..7191cce0 100644
+index 84b1cbea..c7dc4895 100644
 --- a/dlls/d3d12/Makefile.in
 +++ b/dlls/d3d12/Makefile.in
 @@ -1,7 +1,12 @@
  MODULE    = d3d12.dll
  IMPORTLIB = d3d12
+-IMPORTS   = dxgi dxguid wined3d gdi32 user32 uuid win32u
 +UNIXLIB   = d3d12.so
 +UNIX_LIBS = -framework Foundation -framework Metal -framework QuartzCore
- IMPORTS   = dxgi dxguid wined3d gdi32 user32 uuid win32u
++IMPORTS   = dxgi dxguid wined3d gdi32 user32 uuid win32u advapi32
  EXTRAINCL = $(VKD3D_PE_CFLAGS)
  
  SOURCES = \
@@ -209,7 +210,7 @@ index 84b1cbea..7191cce0 100644
 +	metal_cocoa.m \
 +	metal_unix.c
 diff --git a/dlls/d3d12/d3d12_main.c b/dlls/d3d12/d3d12_main.c
-index 50632fa6..72b01ec7 100644
+index 50632fa6..e1eb1cf1 100644
 --- a/dlls/d3d12/d3d12_main.c
 +++ b/dlls/d3d12/d3d12_main.c
 @@ -35,6 +35,11 @@
@@ -217,7 +218,7 @@ index 50632fa6..72b01ec7 100644
  
  WINE_DEFAULT_DEBUG_CHANNEL(d3d12);
 +
-+/* Barrique: Direct3D 12 on Metal (metal.c), with BARRIQUE_D3D12=metal */
++/* Barrique: Direct3D 12 on Metal (metal.c), chosen per program, see metal_enabled() */
 +BOOL metal_enabled(void);
 +HRESULT metal_create_device(IUnknown *adapter, D3D_FEATURE_LEVEL feature_level, const LUID *luid,
 +        REFIID riid, void **out);
@@ -258,10 +259,10 @@ index 50632fa6..72b01ec7 100644
          ERR_(winediag)("Failed to load Vulkan library.\n");
 diff --git a/dlls/d3d12/metal.c b/dlls/d3d12/metal.c
 new file mode 100644
-index 00000000..3c582bef
+index 00000000..cf79a9e5
 --- /dev/null
 +++ b/dlls/d3d12/metal.c
-@@ -0,0 +1,6661 @@
+@@ -0,0 +1,6680 @@
 +/*
 + * Barrique: Direct3D 12 on Metal, PE side
 + *
@@ -292,6 +293,7 @@ index 00000000..3c582bef
 +#define WIN32_NO_STATUS
 +#include "windef.h"
 +#include "winbase.h"
++#include "winreg.h"
 +#include "winternl.h"
 +#include "dxgi1_6.h"
 +#include "d3d12.h"
@@ -432,14 +434,32 @@ index 00000000..3c582bef
 +static mtl_handle mtl_device_handle;
 +static char mtl_device_name[128];
 +
++/* BARRIQUE_D3D12=metal|vkd3d decides if set, then "backend" in the program's
++ * registry key; read by d3d12_backend_for_process() in ntdll/unix/loader.c */
 +BOOL metal_enabled(void)
 +{
 +    static int enabled = -1;
++    WCHAR path[MAX_PATH], key[MAX_PATH + 64], backend[16];
++    DWORD len, size = sizeof(backend);
++    const WCHAR *exe;
 +    char value[16];
 +
-+    if (enabled < 0)
-+        enabled = GetEnvironmentVariableA("BARRIQUE_D3D12", value, sizeof(value)) && !strcmp(value, "metal");
-+    return enabled;
++    if (enabled >= 0) return enabled;
++
++    if ((len = GetEnvironmentVariableA("BARRIQUE_D3D12", value, sizeof(value))))
++        return enabled = len < sizeof(value) && !strcmp(value, "metal");
++
++    len = GetModuleFileNameW(NULL, path, ARRAY_SIZE(path));
++    if (!len || len >= ARRAY_SIZE(path)) return enabled = FALSE;
++    exe = wcsrchr(path, '\\');
++    exe = exe ? exe + 1 : path;
++
++    /* @@ Wine registry key: HKCU\Software\Wine\AppDefaults\app.exe\Direct3D12 */
++    wcscpy(key, L"Software\\Wine\\AppDefaults\\");
++    wcscat(key, exe);
++    wcscat(key, L"\\Direct3D12");
++    return enabled = !RegGetValueW(HKEY_CURRENT_USER, key, L"backend", RRF_RT_REG_SZ, NULL, backend, &size)
++            && !wcscmp(backend, L"metal");
 +}
 +
 +static BOOL WINAPI metal_init_once(INIT_ONCE *once, void *param, void **context)
@@ -13385,10 +13405,10 @@ index d99a9a10..c4cdc49b 100644
          {
 diff --git a/dlls/ntdll/unix/hvf.c b/dlls/ntdll/unix/hvf.c
 new file mode 100644
-index 00000000..f718a48c
+index 00000000..39719f53
 --- /dev/null
 +++ b/dlls/ntdll/unix/hvf.c
-@@ -0,0 +1,1798 @@
+@@ -0,0 +1,1814 @@
 +/*
 + * Run Windows ARM64 code in a Hypervisor.framework VM on macOS
 + *
@@ -13421,6 +13441,7 @@ index 00000000..f718a48c
 +#include <assert.h>
 +#include <fcntl.h>
 +#include <pthread.h>
++#include <pthread/qos.h>
 +#include <stdarg.h>
 +#include <stdio.h>
 +#include <stdlib.h>
@@ -14691,6 +14712,21 @@ index 00000000..f718a48c
 +
 +    if (v) return v;
 +    if (dead_vcpus) free_dead_vcpus();
++    {
++        /* test: BARRIQUE_HVF_QOS=interactive|initiated|show sets (or prints) the
++         * macOS QoS class of threads that run Windows code, which decides
++         * between performance and efficiency cores */
++        static int qos = -1;
++        if (qos < 0)
++        {
++            const char *env = getenv( "BARRIQUE_HVF_QOS" );
++            qos = !env ? 0 : !strcmp( env, "interactive" ) ? QOS_CLASS_USER_INTERACTIVE :
++                  !strcmp( env, "initiated" ) ? QOS_CLASS_USER_INITIATED : !strcmp( env, "show" ) ? 1 : 0;
++        }
++        if (qos == 1)
++            fprintf( stderr, "hvf: thread %04x QoS class %#x\n", (int)GetCurrentThreadId(), (int)qos_class_self() );
++        else if (qos) pthread_set_qos_class_self_np( qos, 0 );
++    }
 +    v = calloc( 1, sizeof(*v) );
 +    /* all vCPUs taken: threads give theirs back when they block, see hvf_release_vcpu() */
 +    for (;;)
@@ -15188,7 +15224,7 @@ index 00000000..f718a48c
 +
 +#endif  /* __APPLE__ && __aarch64__ */
 diff --git a/dlls/ntdll/unix/loader.c b/dlls/ntdll/unix/loader.c
-index dde4b58d..3cf5cdfa 100644
+index dde4b58d..b3024d35 100644
 --- a/dlls/ntdll/unix/loader.c
 +++ b/dlls/ntdll/unix/loader.c
 @@ -86,6 +86,7 @@
@@ -15199,7 +15235,7 @@ index dde4b58d..3cf5cdfa 100644
  #include "wine/list.h"
  #include "wine/debug.h"
  
-@@ -292,16 +293,85 @@ static WORD get_alt_machine( WORD machine )
+@@ -292,16 +293,135 @@ static WORD get_alt_machine( WORD machine )
      }
  }
  
@@ -15250,15 +15286,65 @@ index dde4b58d..3cf5cdfa 100644
 +    return skip;
 +}
 +
-+/* Barrique: the Direct3D 12 Metal backend (BARRIQUE_D3D12=metal) presents
-+ * through Wine's dxgi, and games hand their DXGI adapter to D3D12CreateDevice:
-+ * such processes keep Wine's d3d11/dxgi too. */
++/* Barrique: Direct3D 12 (Metal or vkd3d) presents through Wine's dxgi, and games
++ * hand their DXGI adapter to D3D12CreateDevice, which DXMT's dxgi can't serve:
++ * programs with a Direct3D 12 backend chosen (barrique --d3d12, or BARRIQUE_D3D12
++ * for all) keep Wine's d3d11/dxgi too. metal_enabled() in dlls/d3d12/metal.c
++ * reads the same settings. */
++static BOOL d3d12_backend_for_process(void)
++{
++    static const WCHAR direct3d12W[] = {'\\','D','i','r','e','c','t','3','D','1','2',0};
++    static const WCHAR backendW[] = {'b','a','c','k','e','n','d',0};
++    static const WCHAR metalW[] = {'m','e','t','a','l',0};
++    static const WCHAR vkd3dW[] = {'v','k','d','3','d',0};
++    static int enabled = -1;
++    const char *env = getenv( "BARRIQUE_D3D12" );
++    char buffer[80];
++    KEY_VALUE_PARTIAL_INFORMATION *info = (KEY_VALUE_PARTIAL_INFORMATION *)buffer;
++    UNICODE_STRING name, value;
++    OBJECT_ATTRIBUTES attr;
++    const WCHAR *exe, *p;
++    HANDLE root, key;
++    DWORD count;
++
++    if (env && *env) return !strcmp( env, "metal" ) || !strcmp( env, "vkd3d" );
++    if (enabled != -1) return enabled;
++    if (!main_wargv || !main_wargv[0]) return FALSE;  /* too early to know */
++    exe = main_wargv[0];
++    for (p = exe; *p; p++) if (*p == '\\' || *p == '/') exe = p + 1;
++
++    /* @@ Wine registry key: HKCU\Software\Wine\AppDefaults\app.exe\Direct3D12 */
++    if (open_hkcu_key( "Software\\Wine\\AppDefaults", &root )) return FALSE;
++    name.Length = (wcslen( exe ) + ARRAY_SIZE(direct3d12W) - 1) * sizeof(WCHAR);
++    name.MaximumLength = name.Length + sizeof(WCHAR);
++    if (!(name.Buffer = malloc( name.MaximumLength )))
++    {
++        NtClose( root );
++        return FALSE;
++    }
++    wcscpy( name.Buffer, exe );
++    wcscat( name.Buffer, direct3d12W );
++    InitializeObjectAttributes( &attr, &name, OBJ_CASE_INSENSITIVE, root, NULL );
++    enabled = 0;
++    if (!NtOpenKey( &key, KEY_READ, &attr ))
++    {
++        value.Buffer = (WCHAR *)backendW;
++        value.Length = sizeof(backendW) - sizeof(WCHAR);
++        value.MaximumLength = sizeof(backendW);
++        if (!NtQueryValueKey( key, &value, KeyValuePartialInformation, buffer, sizeof(buffer), &count ) &&
++            info->Type == REG_SZ && info->DataLength == sizeof(metalW) &&  /* same length */
++            (!memcmp( info->Data, metalW, sizeof(metalW) ) || !memcmp( info->Data, vkd3dW, sizeof(vkd3dW) )))
++            enabled = 1;
++        NtClose( key );
++    }
++    NtClose( root );
++    free( name.Buffer );
++    return enabled;
++}
++
 +static BOOL dxmt_skipped(void)
 +{
-+    const char *d3d12 = getenv( "BARRIQUE_D3D12" );
-+
-+    if (d3d12 && !strcmp( d3d12, "metal" )) return TRUE;
-+    return dxmt_skipped_for_process();
++    return d3d12_backend_for_process() || dxmt_skipped_for_process();
 +}
 +
 +static void set_dxmt_dir(void)
@@ -15286,7 +15372,7 @@ index dde4b58d..3cf5cdfa 100644
      if (!build_dir) dll_paths[count++] = dll_dir;
  
      if (path)
-@@ -455,6 +525,68 @@ static void preloader_exec( char **argv )
+@@ -455,6 +575,68 @@ static void preloader_exec( char **argv )
      execv( argv[1], argv + 1 );
  }
  
@@ -15355,7 +15441,7 @@ index dde4b58d..3cf5cdfa 100644
  /* exec the appropriate wine loader for the specified machine */
  static NTSTATUS loader_exec( char **argv, WORD machine )
  {
-@@ -464,6 +596,9 @@ static NTSTATUS loader_exec( char **argv, WORD machine )
+@@ -464,6 +646,9 @@ static NTSTATUS loader_exec( char **argv, WORD machine )
  
      if (((argv[1] = get_alternate_wineloader( machine )))) preloader_exec( argv );
  
@@ -15365,7 +15451,7 @@ index dde4b58d..3cf5cdfa 100644
      argv[1] = strdup( wineloader );
      preloader_exec( argv );
      return STATUS_INVALID_IMAGE_FORMAT;
-@@ -1152,6 +1287,37 @@ static NTSTATUS find_builtin_dll( UNICODE_STRING *nt_name, ANSI_STRING *exp_name
+@@ -1152,6 +1337,37 @@ static NTSTATUS find_builtin_dll( UNICODE_STRING *nt_name, ANSI_STRING *exp_name
  
      TRACE( "looking for %s for file %s\n", debugstr_a(file + pos + 1), debugstr_us(nt_name) );
  
@@ -15403,7 +15489,7 @@ index dde4b58d..3cf5cdfa 100644
      if (build_dir)
      {
          /* try as a dll */
-@@ -1177,6 +1343,8 @@ static NTSTATUS find_builtin_dll( UNICODE_STRING *nt_name, ANSI_STRING *exp_name
+@@ -1177,6 +1393,8 @@ static NTSTATUS find_builtin_dll( UNICODE_STRING *nt_name, ANSI_STRING *exp_name
  
      for (i = 0; dll_paths[i]; i++)
      {
@@ -15412,7 +15498,7 @@ index dde4b58d..3cf5cdfa 100644
          ptr = file + pos;
          ptr = prepend( ptr, pe_dir, strlen(pe_dir) );
          ptr = prepend( ptr, dll_paths[i], strlen(dll_paths[i]) );
-@@ -1521,6 +1689,64 @@ static const void *get_module_data_dir( HMODULE module, ULONG dir, ULONG *size )
+@@ -1521,6 +1739,64 @@ static const void *get_module_data_dir( HMODULE module, ULONG dir, ULONG *size )
      return get_rva( module, data->VirtualAddress );
  }
  
@@ -15477,7 +15563,7 @@ index dde4b58d..3cf5cdfa 100644
  /***********************************************************************
   *           load_ntdll_functions
   */
-@@ -1565,6 +1791,16 @@ static void load_ntdll_functions( HMODULE module )
+@@ -1565,6 +1841,16 @@ static void load_ntdll_functions( HMODULE module )
          *p__wine_unix_call_dispatcher_arm64ec = __wine_unix_call_dispatcher;
      }
      else *p__wine_unix_call_dispatcher = __wine_unix_call_dispatcher;
@@ -15494,7 +15580,7 @@ index dde4b58d..3cf5cdfa 100644
  #undef GET_FUNC
  }
  
-@@ -1830,6 +2066,7 @@ static void start_main_thread(void)
+@@ -1830,6 +2116,7 @@ static void start_main_thread(void)
      struct thread_data *data = virtual_alloc_first_thread_data();
  
      server_init_process( data );

@@ -16,6 +16,7 @@
 #
 #   make-dist.sh [app path] [wine build dir]
 #
+# BARRIQUE_VERSION=<tag> sets the bundle version of a release (default: git describe).
 # Default ~/Work/Personale/wine/dist/Barrique.app from ~/Work/Personale/wine/build-arm64ec. Does not
 # run Wine. Debug information is stripped; every Mach-O is signed ad hoc.
 set -e
@@ -79,7 +80,7 @@ for size in 16 32 128 256 512; do
 done
 iconutil -c icns -o $APP/Contents/Resources/AppIcon.icns $iconset
 rm -rf $iconset
-version=$(git -C $S/.. describe --always --dirty 2>/dev/null || print dev)
+version=${BARRIQUE_VERSION:-$(git -C $S/.. describe --always --dirty 2>/dev/null || print dev)}
 cat > $APP/Contents/Info.plist <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

@@ -9,7 +9,8 @@ Requirements
 ------------
 - A Mac with Apple Silicon (M1 or later). Intel Macs are not supported.
 - macOS 26 or later.
-- About 2 GB of disk space, plus the programs you install.
+- About 2 GB of disk space, plus the programs you install. Translated x86 code
+  is kept on disk too: up to 4 GB with large games.
 
 Install
 -------
@@ -37,16 +38,27 @@ Use
   Deleting that folder resets everything.
 - Direct3D 10/11 uses DXMT (Metal) for 64-bit programs and wined3d for
   32-bit ones; to force wined3d, start from Terminal with BARRIQUE_D3D=wined3d.
+- Direct3D 12 games: choose a backend once per game, from Terminal:
+      /Applications/Barrique.app/Contents/MacOS/barrique --d3d12 metal Game.exe
+  with the name of the game's .exe (the one that runs, not its launcher). It
+  then works however the game is started (Steam, Epic, Finder). "metal" is
+  Barrique's own backend: faster, experimental, tested with Hogwarts Legacy.
+  If a game does not work with it, try "vkd3d". "off" removes the choice.
 
 Known problems
 --------------
+- Direct3D 12 games do not start until a backend is chosen (see above).
+- With "metal", new effects or objects can be missing for a moment the first time
+  they appear, while they compile.
+- Games still pause while loading and the first time they reach new areas.
 - Firefox x64 crashes now and then; rarely, a Firefox page never starts loading.
 - 32-bit x86 programs get no specific work: some may fail.
 - Some programs hang on their first start and work on the second.
 - Steam: login, library and games work (tested: Muck, Portal, Tomb Raider);
   the first start after logging in takes about a minute.
 - Games with kernel anti-cheat (Fortnite, Valorant...) cannot work.
-- Epic Games Launcher installs, but its window does not appear yet.
+- Hogwarts Legacy now and then crashes or stays on its loading screen: start
+  it again.
 - Game controllers and USB devices are supported but untested with real
   hardware (a USB disk and a USB serial RFID reader were tested).
 - Only tested on macOS 27 so far; macOS 26 is untested.

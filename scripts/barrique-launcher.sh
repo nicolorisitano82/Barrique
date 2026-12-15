@@ -7,6 +7,13 @@
 #
 #   barrique [program.exe [args...]]     no program: Wine's file manager
 #   barrique --wine <wine command...>    any Wine command (winecfg, regedit, wineboot...)
+#   barrique --d3d12 metal|vkd3d|off <game.exe>
+#                                        Direct3D 12 for this program, however it is
+#                                        started (Finder, Steam, Epic): metal is
+#                                        Barrique's own backend (experimental, faster),
+#                                        vkd3d goes through MoltenVK. DXMT's DXGI can't
+#                                        serve Direct3D 12, so the program's Direct3D
+#                                        10/11 uses wined3d. off: back to DXMT.
 #
 # Settings (environment, read once per run):
 #   BARRIQUE_D3D=dxmt|wined3d   Direct3D 10/11 backend (default dxmt: over Apple's
@@ -19,7 +26,7 @@
 #                               round trips (Hogwarts Legacy ~20 -> 25-35 FPS); must be
 #                               the same for every program sharing a wineserver
 #   FEX_DISKCACHE=0|1           FEX keeps translated x86 code on disk (default 1), in
-#                               the prefix (AppData/Local/fex-emu/DiskCache, 1 GB at most):
+#                               the prefix (AppData/Local/fex-emu/DiskCache, 4 GB at most):
 #                               the second time a program or game area runs it is not
 #                               translated again (Firefox x64 36 s -> 27 s, less stutter)
 set -e
@@ -75,7 +82,20 @@ if [[ ! -f $stamp || $(<$stamp) != $sum ]]; then
     fi
 fi
 
-if [[ $1 == --wine ]]; then
+if [[ $1 == --d3d12 ]]; then
+    exe=${${3:-}##*[/\\]}
+    if [[ $# != 3 || $2 != (metal|vkd3d|off) || ${exe:l} != *.exe ]]; then
+        print -u2 "usage: barrique --d3d12 metal|vkd3d|off <game.exe>"
+        exit 2
+    fi
+    key="HKCU\\Software\\Wine\\AppDefaults\\$exe\\Direct3D12"
+    if ! "$wine" reg add "$key" /v backend /d $2 /f >> $log 2>&1; then
+        print -u2 "could not write the setting, see $log"
+        exit 1
+    fi
+    print "$exe: Direct3D 12 backend set to $2, used from its next start"
+    exit 0
+elif [[ $1 == --wine ]]; then
     shift
     exec "$wine" "$@"
 elif [[ -n $1 ]]; then
